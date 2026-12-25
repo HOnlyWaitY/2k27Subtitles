@@ -5,23 +5,42 @@ Features:
   warm NBA accent bar, crisp Microsoft YaHei UI text with drop shadow)
 - Click-through by default (mouse clicks pass straight into NBA 2K27);
   unlockable via System Tray to drag & save exact screen position
-- Built-in first-run model download progress dialog (no Ollama/LM Studio needed)
-- Settings panel for display mode (纯中文 / 中英双语), font size, opacity,
-  MyCareer player name, audio loopback device, and test subtitle preview
+- Portable model directory (defaults to `<app_dir>/models`, off C: drive)
+  plus folder picker in Settings and before first-run model download
+- Full startup error popup + persistent `<app_dir>/logs/nba2k_subtitles.log`
 """
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 import sys
 import threading
+import traceback
 
 from ..assets import AssetManager
 from ..audio.capture import list_audio_devices
-from ..config import AppConfig
+from ..config import AppConfig, project_root
 from ..pipeline import SubtitlePipeline
 from ..types import DisplayMode, LatencyMetrics, ProviderKind, SubtitleEvent
 from .web_overlay import WebOverlayServer
+
+
+def _log_file_path() -> Path:
+    log_dir = project_root() / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    return log_dir / "nba2k_subtitles.log"
+
+
+def _append_log(level: str, message: str) -> None:
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] [{level}] {message}"
+    print(line, flush=True)
+    try:
+        with _log_file_path().open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except Exception:
+        pass
 
 
 def _apply_win32_click_through(hwnd: int, click_through: bool) -> None:
@@ -64,6 +83,7 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
         QDialog,
         QDialogButtonBox,
         QDoubleSpinBox,
+        QFileDialog,
         QFormLayout,
         QFrame,
         QGraphicsDropShadowEffect,
@@ -84,6 +104,7 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
     class Bridge(QObject):
         subtitle_received = Signal(object)
         status_received = Signal(str)
+        startup_failed = Signal(str)
         download_progress = Signal(str, int, int)
         download_finished = Signal(bool, str)
 
@@ -328,15 +349,16 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
                 event.accept()
 
     class SettingsDialog(QDialog):
-        """Compact settings dialog for display mode, MyCareer name, audio, and models."""
+        """Compact settings dialog for display mode, model folder, MyCareer name, and audio."""
 
         def __init__(self, cfg: AppConfig, hud_win: SubtitleHudWindow, pipeline: SubtitlePipeline) -> None:
             super().__init__()
             self.cfg = cfg
             self.hud_win = hud_win
             self.pipeline = pipeline
+            self.dir_changed = False
             self.setWindowTitle("NBA 2K27 实时字幕设置")
-            self.setMinimumWidth(440)
+            self.setMinimumWidth(500)
 
             layout = QVBoxLayout(self)
             form = QFormLayout()
@@ -364,6 +386,14 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             self.latency_check = QCheckBox("角落显示延迟耗时 (如 0.6s)")
             self.latency_check.setChecked(cfg.hud.show_latency_badge)
             form.addRow("", self.latency_check)
+
+            dir_row = QHBoxLayout()
+            self.data_dir_edit = QLineEdit(str(cfg.resolved_data_dir()))
+            browse_btn = QPushButton("浏览...")
+            browse_btn.clicked.connect(self._browse_dir)
+            dir_row.addWidget(self.data_dir_edit, stretch=1)
+            dir_row.addWidget(browse_btn)
+            form.addRow("模型存放目录:", dir_row)
 
             self.mc_en_edit = QLineEdit(cfg.glossary.mycareer_name_en)
             self.mc_zh_edit = QLineEdit(cfg.glossary.mycareer_name_zh)
@@ -399,6 +429,15 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             buttons.rejected.connect(self.reject)
             layout.addWidget(buttons)
 
+        def _browse_dir(self) -> None:
+            chosen = QFileDialog.getExistingDirectory(
+                self,
+                "选择离线模型存放目录（建议放在 D/E/F 盘）",
+                self.data_dir_edit.text().strip() or str(project_root()),
+            )
+            if chosen:
+                self.data_dir_edit.setText(chosen)
+
         def _send_preview(self) -> None:
             self.cfg.hud.display_mode = str(self.mode_combo.currentData())
             self.cfg.hud.font_size = int(self.font_spin.value())
@@ -416,6 +455,10 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             )
 
         def _apply_and_accept(self) -> None:
+            new_dir = self.data_dir_edit.text().strip()
+            if new_dir and Path(new_dir).expanduser().resolve() != self.cfg.resolved_data_dir():
+                self.cfg.data_dir = str(Path(new_dir).expanduser().resolve())
+                self.dir_changed = True
             self.cfg.hud.display_mode = str(self.mode_combo.currentData())
             self.cfg.hud.font_size = int(self.font_spin.value())
             self.cfg.hud.background_opacity = float(self.opacity_spin.value())
@@ -425,6 +468,13 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             self.pipeline.glossary.set_mycareer_name(self.mc_en_edit.text(), self.mc_zh_edit.text())
             self.cfg.save(config_path)
             self.hud_win.apply_style()
+            if self.dir_changed:
+                QMessageBox.information(
+                    self,
+                    "模型目录已更改",
+                    f"模型目录已保存到：\n{self.cfg.resolved_data_dir()}\n\n"
+                    "重新启动程序（或点击托盘「检查并修复离线模型」）即可生效。",
+                )
             self.accept()
 
     app = QApplication(sys.argv)
@@ -434,6 +484,7 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
     hud = SubtitleHudWindow(config)
     pipeline = SubtitlePipeline(config)
     web_overlay: WebOverlayServer | None = None
+    last_error = [""]
 
     if config.hud.enable_web_overlay:
         web_overlay = WebOverlayServer(config.hud)
@@ -479,6 +530,18 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
     settings_action.triggered.connect(lambda: SettingsDialog(config, hud, pipeline).exec())
     menu.addAction(settings_action)
 
+    def _show_error_details() -> None:
+        msg = last_error[0] or "当前没有启动报错。"
+        QMessageBox.information(
+            None,
+            "运行状态与日志详情",
+            f"{msg}\n\n模型目录：{config.resolved_data_dir()}\n日志文件：{_log_file_path()}",
+        )
+
+    err_action = QAction("查看报错详情 / 日志路径...", menu)
+    err_action.triggered.connect(_show_error_details)
+    menu.addAction(err_action)
+
     if web_overlay is not None:
         obs_action = QAction(f"OBS 浏览器源: {web_overlay.url}", menu)
         obs_action.setEnabled(False)
@@ -501,9 +564,25 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
     tray.show()
 
     def _on_status(msg: str) -> None:
-        status_action.setText(f"状态：{msg[:48]}")
+        _append_log("INFO", msg)
+        short = msg if len(msg) <= 46 else msg[:43] + "..."
+        status_action.setText(f"状态：{short}")
+
+    def _on_startup_failed(full_err: str) -> None:
+        last_error[0] = full_err
+        _append_log("ERROR", full_err)
+        status_action.setText("状态：启动失败（点下方「查看报错详情」）")
+        QMessageBox.warning(
+            None,
+            "NBA 2K27 字幕启动失败",
+            f"启动过程中出现错误：\n\n{full_err}\n\n"
+            f"模型目录：{config.resolved_data_dir()}\n"
+            f"完整日志已保存至：{_log_file_path()}\n\n"
+            "若提示模型文件损坏，可重新运行 Download-Models.bat 自动校验并修复。",
+        )
 
     bridge.status_received.connect(_on_status)
+    bridge.startup_failed.connect(_on_startup_failed)
     pipeline.add_status_sink(lambda msg: bridge.status_received.emit(msg))
 
     def _start_pipeline_async() -> None:
@@ -511,69 +590,100 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             try:
                 pipeline.start()
             except Exception as exc:
-                bridge.status_received.emit(f"启动失败: {exc}")
+                _append_log("TRACE", traceback.format_exc())
+                bridge.startup_failed.emit(str(exc))
 
         threading.Thread(target=_worker, name="pipeline-starter", daemon=True).start()
 
-    # Auto-check offline models on startup and offer one-click built-in download.
-    assets = AssetManager(config)
-    missing = assets.missing_assets()
-    if missing:
+    def _prompt_and_download() -> None:
+        assets = AssetManager(config)
+        missing = assets.missing_assets()
+        if not missing:
+            hud.show_text("正在启动 NBA 2K27 实时解说字幕...", "", "启动中", 3.5)
+            _start_pipeline_async()
+            return
+
         total_mb = sum(a.approx_mb for a in missing)
-        names = "\n".join(f"• {a.display_name}" for a in missing)
-        reply = QMessageBox.question(
-            None,
-            "首次运行：下载离线语音与翻译模型",
-            f"检测到以下内置离线模型尚未下载（约 {total_mb} MB，支持国内镜像加速）：\n\n"
-            f"{names}\n\n"
-            "是否立即自动下载？",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.Yes,
+        lines = "\n".join(f"• {a.display_name}" for a in missing)
+        box = QMessageBox()
+        box.setWindowTitle("下载 / 修复离线语音与翻译模型")
+        box.setIcon(QMessageBox.Question)
+        box.setText(
+            f"检测到以下离线模型缺失或未通过完整性校验（约 {total_mb} MB，国内镜像加速）：\n\n"
+            f"{lines}\n\n"
+            f"模型保存位置（默认不占 C 盘）：\n{config.resolved_data_dir()}"
         )
-        if reply == QMessageBox.Yes:
-            progress = QProgressDialog("正在准备下载离线模型...", "取消", 0, 100)
-            progress.setWindowTitle("NBA 2K27 字幕模型下载")
-            progress.setWindowModality(Qt.ApplicationModal)
-            progress.setMinimumWidth(460)
-            progress.show()
+        btn_dl = box.addButton("立即下载到当前目录", QMessageBox.AcceptRole)
+        btn_dir = box.addButton("更换存放目录...", QMessageBox.ActionRole)
+        box.addButton("稍后", QMessageBox.RejectRole)
+        box.exec()
 
-            def _on_prog(label: str, received: int, total: int) -> None:
-                if total > 0:
-                    pct = int(min(100, received * 100 // total))
-                    mb_r = received / (1024 * 1024)
-                    mb_t = total / (1024 * 1024)
-                    progress.setLabelText(f"正在下载：{label}\n{mb_r:.1f} MB / {mb_t:.1f} MB ({pct}%)")
-                    progress.setValue(pct)
-                else:
-                    mb_r = received / (1024 * 1024)
-                    progress.setLabelText(f"正在下载：{label}\n已下载 {mb_r:.1f} MB...")
+        clicked = box.clickedButton()
+        if clicked == btn_dir:
+            chosen = QFileDialog.getExistingDirectory(
+                None,
+                "选择模型存放目录（建议 D/E/F 盘）",
+                str(config.resolved_data_dir().parent),
+            )
+            if chosen:
+                config.data_dir = str(Path(chosen).expanduser().resolve())
+                config.save(config_path)
+            _prompt_and_download()
+            return
 
-            def _on_done(ok: bool, err: str) -> None:
-                progress.close()
-                if ok:
-                    hud.show_text("离线模型已就绪，正在启动本地翻译引擎...", "", "启动中", 4.0)
-                    _start_pipeline_async()
-                else:
-                    QMessageBox.critical(None, "下载失败", f"模型下载失败：\n{err}")
+        if clicked != btn_dl:
+            hud.show_text("请先运行「Download-Models.bat」下载离线模型", "", "未就绪", 6.0)
+            return
 
-            bridge.download_progress.connect(_on_prog)
-            bridge.download_finished.connect(_on_done)
+        progress = QProgressDialog("正在准备下载离线模型...", "取消", 0, 100)
+        progress.setWindowTitle("NBA 2K27 字幕模型下载")
+        progress.setWindowModality(Qt.ApplicationModal)
+        progress.setMinimumWidth(480)
+        progress.show()
 
-            def _dl_worker() -> None:
-                try:
-                    assets.ensure_all(
-                        progress_cb=lambda lbl, r, t: bridge.download_progress.emit(lbl, r, t),
-                        status_cb=lambda m: bridge.status_received.emit(m),
-                    )
-                    bridge.download_finished.emit(True, "")
-                except Exception as exc:
-                    bridge.download_finished.emit(False, str(exc))
+        def _on_prog(label: str, received: int, total: int) -> None:
+            if total > 0:
+                pct = int(min(100, received * 100 // total))
+                mb_r = received / (1024 * 1024)
+                mb_t = total / (1024 * 1024)
+                progress.setLabelText(f"正在下载：{label}\n{mb_r:.1f} MB / {mb_t:.1f} MB ({pct}%)")
+                progress.setValue(pct)
+            else:
+                mb_r = received / (1024 * 1024)
+                progress.setLabelText(f"正在下载：{label}\n已下载 {mb_r:.1f} MB...")
 
-            threading.Thread(target=_dl_worker, name="asset-downloader", daemon=True).start()
-        else:
-            hud.show_text("请先通过「Download-Models.bat」下载离线模型", "", "未就绪", 6.0)
-    else:
-        hud.show_text("正在启动 NBA 2K27 实时解说字幕...", "", "启动中", 3.5)
-        _start_pipeline_async()
+        def _on_done(ok: bool, err: str) -> None:
+            progress.close()
+            if ok:
+                hud.show_text("离线模型校验通过，正在启动本地翻译引擎...", "", "启动中", 4.0)
+                _start_pipeline_async()
+            else:
+                _on_startup_failed(f"模型下载失败：{err}")
 
+        try:
+            bridge.download_progress.disconnect()
+            bridge.download_finished.disconnect()
+        except Exception:
+            pass
+        bridge.download_progress.connect(_on_prog)
+        bridge.download_finished.connect(_on_done)
+
+        def _dl_worker() -> None:
+            try:
+                AssetManager(config).ensure_all(
+                    progress_cb=lambda lbl, r, t: bridge.download_progress.emit(lbl, r, t),
+                    status_cb=lambda m: bridge.status_received.emit(m),
+                )
+                bridge.download_finished.emit(True, "")
+            except Exception as exc:
+                _append_log("TRACE", traceback.format_exc())
+                bridge.download_finished.emit(False, str(exc))
+
+        threading.Thread(target=_dl_worker, name="asset-downloader", daemon=True).start()
+
+    repair_action = QAction("检查 / 修复离线模型...", menu)
+    repair_action.triggered.connect(_prompt_and_download)
+    menu.insertAction(err_action, repair_action)
+
+    _prompt_and_download()
     return app.exec()

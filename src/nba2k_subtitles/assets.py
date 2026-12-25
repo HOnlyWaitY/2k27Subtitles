@@ -1,15 +1,16 @@
-"""Built-in offline model & runtime asset manager with China mirror fallback.
+"""Built-in offline model & runtime asset manager with integrity checks and China mirrors.
 
 Downloads and verifies:
-1. Silero VAD (`silero_vad.onnx`)
-2. sherpa-onnx Parakeet TDT 0.6B v2 int8 (English ASR)
+1. Silero VAD (`silero_vad.onnx`, exact SHA-256 verified)
+2. sherpa-onnx Parakeet TDT 0.6B v2 int8 (English ASR, file size verified)
 3. llama.cpp `llama-server` Windows binary (Vulkan default for RTX 5070 Ti; CUDA12/CPU options)
-4. Local translation GGUF model (`Qwen2.5-3B-Instruct-Q4_K_M` default for 5070 Ti; `Qwen2.5-1.5B` light option)
+4. Local translation GGUF model (`Qwen2.5-3B-Instruct-Q4_K_M` default for 5070 Ti; `Qwen2.5-1.5B` light option, GGUF magic + size verified)
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import hashlib
 from pathlib import Path
 import shutil
 import sys
@@ -27,6 +28,17 @@ LLAMA_CPP_TAG = "b13708"
 
 
 @dataclass(frozen=True)
+class FileCheck:
+    """Integrity rule for an installed file."""
+
+    rel_path: str
+    min_bytes: int = 1
+    exact_bytes: int | None = None
+    sha256: str = ""
+    magic_prefix: bytes = b""
+
+
+@dataclass(frozen=True)
 class AssetSpec:
     """Declarative downloadable asset with ordered direct + China mirror URLs."""
 
@@ -39,6 +51,7 @@ class AssetSpec:
     archive_format: str = ""  # "", "zip", "tar.bz2"
     strip_prefix: str = ""
     approx_mb: int = 0
+    file_checks: tuple[FileCheck, ...] = field(default_factory=tuple)
 
     def ordered_urls(self, prefer_china: bool = True) -> tuple[str, ...]:
         if prefer_china:
@@ -46,20 +59,26 @@ class AssetSpec:
         return self.urls_global + self.urls_china
 
 
+# Canonical k2-fsa/sherpa-onnx Silero VAD (exact SHA-256 verified across all mirrors).
 SILERO_VAD_ASSET = AssetSpec(
     asset_id="silero-vad",
-    display_name="Silero VAD 语音活动检测 (~2 MB)",
+    display_name="Silero VAD 语音活动检测 (~0.6 MB)",
     relative_target="asr/silero_vad.onnx",
     required_files=("asr/silero_vad.onnx",),
     urls_global=(
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
-        "https://raw.githubusercontent.com/snakers4/silero-vad/5cd2ba54db059f961e7545d4f211b44f005a6dfb/files/silero_vad.onnx",
     ),
     urls_china=(
-        "https://cdn.jsdelivr.net/gh/snakers4/silero-vad@5cd2ba54db059f961e7545d4f211b44f005a6dfb/files/silero_vad.onnx",
         "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
     ),
-    approx_mb=2,
+    approx_mb=1,
+    file_checks=(
+        FileCheck(
+            rel_path="asr/silero_vad.onnx",
+            exact_bytes=643854,
+            sha256="9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
+        ),
+    ),
 )
 
 PARAKEET_ASR_ASSET = AssetSpec(
@@ -81,12 +100,18 @@ PARAKEET_ASR_ASSET = AssetSpec(
     archive_format="tar.bz2",
     strip_prefix="sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/",
     approx_mb=460,
+    file_checks=(
+        FileCheck("asr/parakeet-tdt-0.6b-v2-int8/encoder.int8.onnx", min_bytes=500_000_000),
+        FileCheck("asr/parakeet-tdt-0.6b-v2-int8/decoder.int8.onnx", min_bytes=5_000_000),
+        FileCheck("asr/parakeet-tdt-0.6b-v2-int8/joiner.int8.onnx", min_bytes=1_000_000),
+        FileCheck("asr/parakeet-tdt-0.6b-v2-int8/tokens.txt", min_bytes=4_000),
+    ),
 )
 
 LLAMA_RUNTIMES: dict[str, AssetSpec] = {
     "vulkan": AssetSpec(
         asset_id="llama-server-vulkan",
-        display_name=f"llama.cpp {LLAMA_CPP_TAG} Vulkan GPU 推理引擎 (~38 MB)",
+        display_name=f"llama.cpp {LLAMA_CPP_TAG} Vulkan GPU 推理引擎 (~30 MB)",
         relative_target="runtime/llama-vulkan",
         required_files=("runtime/llama-vulkan/llama-server.exe",),
         urls_global=(
@@ -96,7 +121,8 @@ LLAMA_RUNTIMES: dict[str, AssetSpec] = {
             f"https://gh-proxy.com/https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_TAG}/llama-{LLAMA_CPP_TAG}-bin-win-vulkan-x64.zip",
         ),
         archive_format="zip",
-        approx_mb=38,
+        approx_mb=30,
+        file_checks=(FileCheck("runtime/llama-vulkan/llama-server.exe", min_bytes=500_000, magic_prefix=b"MZ"),),
     ),
     "cuda12": AssetSpec(
         asset_id="llama-server-cuda12",
@@ -111,6 +137,7 @@ LLAMA_RUNTIMES: dict[str, AssetSpec] = {
         ),
         archive_format="zip",
         approx_mb=60,
+        file_checks=(FileCheck("runtime/llama-cuda12/llama-server.exe", min_bytes=500_000, magic_prefix=b"MZ"),),
     ),
     "cpu": AssetSpec(
         asset_id="llama-server-cpu",
@@ -125,6 +152,7 @@ LLAMA_RUNTIMES: dict[str, AssetSpec] = {
         ),
         archive_format="zip",
         approx_mb=25,
+        file_checks=(FileCheck("runtime/llama-cpu/llama-server.exe", min_bytes=500_000, magic_prefix=b"MZ"),),
     ),
 }
 
@@ -141,12 +169,13 @@ LLAMA_CUDA12_RUNTIME_DLLS = AssetSpec(
     ),
     archive_format="zip",
     approx_mb=190,
+    file_checks=(FileCheck("runtime/llama-cuda12/cublas64_12.dll", min_bytes=1_000_000, magic_prefix=b"MZ"),),
 )
 
 TRANSLATION_MODELS: dict[str, AssetSpec] = {
     "qwen2.5-3b-q4": AssetSpec(
         asset_id="qwen2.5-3b-q4",
-        display_name="Qwen2.5-3B-Instruct Q4_K_M 本地翻译模型 (~1.95 GB，推荐 5070 Ti)",
+        display_name="Qwen2.5-3B-Instruct Q4_K_M 本地翻译模型 (~1.96 GB，推荐 5070 Ti)",
         relative_target="llm/qwen2.5-3b-instruct-q4_k_m.gguf",
         required_files=("llm/qwen2.5-3b-instruct-q4_k_m.gguf",),
         urls_global=(
@@ -156,7 +185,14 @@ TRANSLATION_MODELS: dict[str, AssetSpec] = {
             "https://modelscope.cn/models/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/master/qwen2.5-3b-instruct-q4_k_m.gguf",
             "https://hf-mirror.com/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
         ),
-        approx_mb=1950,
+        approx_mb=2007,
+        file_checks=(
+            FileCheck(
+                "llm/qwen2.5-3b-instruct-q4_k_m.gguf",
+                exact_bytes=2104932768,
+                magic_prefix=b"GGUF",
+            ),
+        ),
     ),
     "qwen2.5-1.5b-q4": AssetSpec(
         asset_id="qwen2.5-1.5b-q4",
@@ -170,7 +206,14 @@ TRANSLATION_MODELS: dict[str, AssetSpec] = {
             "https://modelscope.cn/models/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/e8b19c78f775ccbcf6df15ceace6bb5276f09765/qwen2.5-1.5b-instruct-q4_k_m.gguf",
             "https://hf-mirror.com/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/91cad51170dc346986eccefdc2dd33a9da36ead9/qwen2.5-1.5b-instruct-q4_k_m.gguf",
         ),
-        approx_mb=1050,
+        approx_mb=1065,
+        file_checks=(
+            FileCheck(
+                "llm/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+                exact_bytes=1117320736,
+                magic_prefix=b"GGUF",
+            ),
+        ),
     ),
 }
 
@@ -183,6 +226,39 @@ class ResolvedAssetPaths:
     parakeet_dir: Path
     llama_server_exe: Path | None
     llm_model_gguf: Path | None
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def verify_file_check(root: Path, check: FileCheck) -> str | None:
+    """Return None if valid, or a human-readable failure reason."""
+    p = root / check.rel_path
+    if not p.is_file():
+        return f"缺失文件 {check.rel_path}"
+    size = p.stat().st_size
+    if check.exact_bytes is not None and size != check.exact_bytes:
+        return f"{check.rel_path} 文件大小不符（实际 {size} 字节，应为 {check.exact_bytes} 字节，可能下载不完整）"
+    if size < check.min_bytes:
+        return f"{check.rel_path} 文件过小（实际 {size} 字节，应 >= {check.min_bytes} 字节，可能下载损坏）"
+    if check.magic_prefix:
+        with p.open("rb") as fh:
+            head = fh.read(len(check.magic_prefix))
+        if head != check.magic_prefix:
+            return f"{check.rel_path} 文件头损坏（可能下载到了错误网页或镜像异常）"
+    if check.sha256:
+        actual = _sha256_file(p)
+        if actual != check.sha256.lower():
+            return f"{check.rel_path} SHA-256 校验不匹配（文件已损坏）"
+    return None
 
 
 class AssetManager:
@@ -209,8 +285,17 @@ class AssetManager:
             specs.append(TRANSLATION_MODELS[preset])
         return specs
 
+    def verify_asset(self, spec: AssetSpec) -> str | None:
+        """Return None when asset is intact and ready, else describe what is missing/corrupt."""
+        checks = spec.file_checks or tuple(FileCheck(rel_path=rel) for rel in spec.required_files)
+        for chk in checks:
+            problem = verify_file_check(self.root, chk)
+            if problem is not None:
+                return problem
+        return None
+
     def is_asset_installed(self, spec: AssetSpec) -> bool:
-        return all((self.root / rel).is_file() and (self.root / rel).stat().st_size > 0 for rel in spec.required_files)
+        return self.verify_asset(spec) is None
 
     def missing_assets(self, include_windows_runtime: bool | None = None) -> list[AssetSpec]:
         return [s for s in self.required_assets(include_windows_runtime) if not self.is_asset_installed(s)]
@@ -229,7 +314,6 @@ class AssetManager:
             if sys.platform == "win32":
                 llama_exe = self.root / LLAMA_RUNTIMES[rt_key].relative_target / "llama-server.exe"
             else:
-                # Allow pre-installed `llama-server` on PATH on Linux/macOS.
                 found = shutil.which("llama-server")
                 llama_exe = Path(found) if found else None
             preset = self.config.translation.model_preset
@@ -263,9 +347,17 @@ class AssetManager:
         downloads_dir.mkdir(parents=True, exist_ok=True)
         ext = f".{spec.archive_format}" if spec.archive_format else Path(spec.relative_target).suffix
         part_path = downloads_dir / f"{spec.asset_id}{ext}.part"
+        url_meta = downloads_dir / f"{spec.asset_id}{ext}.url"
 
         last_err: Exception | None = None
         for idx, url in enumerate(urls, start=1):
+            # Never resume a .part file produced by a different mirror URL.
+            if part_path.exists():
+                prev_url = url_meta.read_text(encoding="utf-8").strip() if url_meta.exists() else ""
+                if prev_url != url:
+                    part_path.unlink(missing_ok=True)
+            url_meta.write_text(url, encoding="utf-8")
+
             if status_cb:
                 status_cb(f"正在下载 {spec.display_name}（源 {idx}/{len(urls)}）...")
             try:
@@ -276,15 +368,24 @@ class AssetManager:
                         status_cb(f"正在解压 {spec.display_name}...")
                     self._extract_archive(part_path, target_dir, spec.archive_format, spec.strip_prefix)
                     part_path.unlink(missing_ok=True)
+                    url_meta.unlink(missing_ok=True)
                 else:
                     dest = self.root / spec.relative_target
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     shutil.move(str(part_path), str(dest))
-                if not self.is_asset_installed(spec):
-                    raise RuntimeError(f"Asset verification failed after install: {spec.asset_id}")
+                    url_meta.unlink(missing_ok=True)
+                problem = self.verify_asset(spec)
+                if problem is not None:
+                    # Remove corrupt file so next mirror downloads cleanly.
+                    if not spec.archive_format:
+                        (self.root / spec.relative_target).unlink(missing_ok=True)
+                    raise RuntimeError(f"完整性校验失败: {problem}")
                 return
             except Exception as exc:
                 last_err = exc
+                # Delete partial file on corruption/error before trying the next mirror.
+                if "校验失败" in str(exc) or "HTML" in str(exc) or "大小不符" in str(exc):
+                    part_path.unlink(missing_ok=True)
                 if status_cb:
                     status_cb(f"源 {idx} 下载失败 ({exc})，尝试切换下一个镜像...")
                 continue
@@ -299,17 +400,20 @@ class AssetManager:
         progress_cb: ProgressCallback | None = None,
     ) -> None:
         existing = dest.stat().st_size if dest.exists() else 0
-        headers = {"User-Agent": "NBA2K27Subtitles/0.1"}
+        headers = {"User-Agent": "NBA2K27Subtitles/0.1.2"}
         if existing > 0:
             headers["Range"] = f"bytes={existing}-"
 
         with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30.0, read=60.0)) as client:
             with client.stream("GET", url, headers=headers) as resp:
                 if resp.status_code == 416:
-                    # Already complete.
                     return
                 if resp.status_code not in (200, 206):
                     raise RuntimeError(f"HTTP {resp.status_code}")
+
+                ctype = (resp.headers.get("content-type") or "").lower()
+                if "text/html" in ctype:
+                    raise RuntimeError(f"镜像返回了 HTML 错误页而非二进制模型 ({ctype})")
 
                 mode = "ab" if resp.status_code == 206 and existing > 0 else "wb"
                 received = existing if mode == "ab" else 0
@@ -324,6 +428,9 @@ class AssetManager:
                         received += len(chunk)
                         if progress_cb is not None:
                             progress_cb(label, received, total)
+
+                if total > 0 and received < total:
+                    raise RuntimeError(f"下载中途断开（已收 {received} / 应为 {total} 字节）")
 
     @staticmethod
     def _extract_archive(archive_path: Path, target_dir: Path, fmt: str, strip_prefix: str = "") -> None:

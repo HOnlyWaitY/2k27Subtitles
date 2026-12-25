@@ -13,20 +13,17 @@ import time
 from . import __version__
 from .assets import AssetManager
 from .audio.capture import WavFileAudioSource, list_audio_devices
-from .config import AppConfig
+from .config import AppConfig, project_root
 from .pipeline import SubtitlePipeline
 from .providers.asr_provider import LiveAsrSubtitleProvider
 from .types import SubtitleEvent
 from .ui.web_overlay import WebOverlayServer
 
 
-def _default_config_path(cfg: AppConfig, override: str | None) -> Path:
+def _default_config_path(_cfg: AppConfig, override: str | None) -> Path:
     if override:
         return Path(override).expanduser().resolve()
-    local = Path.cwd() / "config.json"
-    if local.exists():
-        return local
-    return cfg.resolved_data_dir() / "config.json"
+    return project_root() / "config.json"
 
 
 def _cmd_download(cfg: AppConfig, args: argparse.Namespace) -> int:
@@ -40,13 +37,14 @@ def _cmd_download(cfg: AppConfig, args: argparse.Namespace) -> int:
     assets = AssetManager(cfg)
     missing = assets.missing_assets()
     if not missing:
-        print(f"[OK] 所有离线模型和运行库均已就绪：{cfg.resolved_data_dir()}")
+        print(f"[OK] 所有离线模型和运行库均已通过完整性校验：{cfg.resolved_data_dir()}")
         return 0
 
-    print(f"数据目录：{cfg.resolved_data_dir()}")
-    print(f"需要下载 {len(missing)} 项离线资产：")
+    print(f"模型存放目录：{cfg.resolved_data_dir()}")
+    print(f"需要下载/修复 {len(missing)} 项离线资产：")
     for spec in missing:
-        print(f"  - {spec.display_name}")
+        reason = assets.verify_asset(spec)
+        print(f"  - {spec.display_name}（原因：{reason}）")
 
     last_print = [0.0]
 
@@ -91,7 +89,7 @@ def _cmd_devices(_cfg: AppConfig, _args: argparse.Namespace) -> int:
 def _cmd_doctor(cfg: AppConfig, _args: argparse.Namespace) -> int:
     print(f"NBA 2K27 Subtitles v{__version__}")
     print(f"Python:      {sys.version.split()[0]} ({sys.platform})")
-    print(f"Data dir:    {cfg.resolved_data_dir()}")
+    print(f"Models dir:  {cfg.resolved_data_dir()}")
     print(f"Glossary:    {cfg.resolved_glossary_path()} (exists={cfg.resolved_glossary_path().exists()})")
     print(f"Display:     {cfg.hud.display_mode} (默认纯中文)")
     print(f"LLM preset:  {cfg.translation.model_preset} / runtime={cfg.translation.runtime_backend}")
@@ -107,11 +105,11 @@ def _cmd_doctor(cfg: AppConfig, _args: argparse.Namespace) -> int:
     assets = AssetManager(cfg)
     missing = assets.missing_assets()
     if not missing:
-        print("离线模型状态: 全部就绪")
+        print("离线模型状态: 全部就绪（完整性校验通过）")
     else:
-        print("离线模型状态: 缺失以下项目（运行 `nba2k-subtitles download` 自动获取）：")
+        print("离线模型状态: 存在缺失或损坏项目（运行 `Download-Models.bat` 或 `nba2k-subtitles download` 自动修复）：")
         for m in missing:
-            print(f"  - {m.display_name}")
+            print(f"  - {m.display_name}: {assets.verify_asset(m)}")
     return 0
 
 

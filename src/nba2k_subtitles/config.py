@@ -11,20 +11,17 @@ from typing import Any
 from .types import DisplayMode
 
 
+def project_root() -> Path:
+    """Locate repository/app root containing data/nba_glossary.json and portable models/."""
+    return Path(__file__).resolve().parents[2]
+
+
 def default_data_dir() -> Path:
-    """Return persistent user data directory for downloaded models and runtimes."""
+    """Return persistent model/runtime directory (portable `<app_dir>/models` by default, off C: drive)."""
     env = os.environ.get("NBA2K_SUBTITLES_DATA_DIR")
     if env:
         return Path(env).expanduser().resolve()
-    if os.name == "nt":
-        base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
-        return base / "NBA2K27Subtitles"
-    return Path.home() / ".local" / "share" / "nba2k27-subtitles"
-
-
-def project_root() -> Path:
-    """Locate repository root containing data/nba_glossary.json when running from source."""
-    return Path(__file__).resolve().parents[2]
+    return project_root() / "models"
 
 
 @dataclass

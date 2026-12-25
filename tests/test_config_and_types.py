@@ -8,6 +8,7 @@ from nba2k_subtitles.types import DisplayMode, HybridArbiter, ProviderKind, Subt
 
 def test_default_config_is_chinese_only_and_5070ti_tuned():
     cfg = AppConfig()
+    assert cfg.resolved_data_dir().name == "models"
     assert cfg.hud.display_mode == DisplayMode.CHINESE_ONLY.value
     assert cfg.translation.backend == "local_llama"
     assert cfg.translation.runtime_backend == "vulkan"

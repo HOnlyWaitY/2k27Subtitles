@@ -8,5 +8,7 @@ build/
 .pytest_cache/
 config.json
 _downloads/
+models/
+logs/
 *.gguf
 *.onnx
