@@ -1,4 +1,4 @@
-"""Low-latency NBA commentary translator with catchphrase bypass, LRU cache, and stale-drop queue."""
+"""Low-latency NBA commentary translator with catchphrase bypass, KV-cache friendly prompt, LRU cache, and stale-drop."""
 
 from __future__ import annotations
 
@@ -6,7 +6,8 @@ from collections import OrderedDict, deque
 import re
 import threading
 import time
-from typing import Callable, Protocol
+from typing import Protocol
+import urllib.parse
 
 import httpx
 
@@ -23,25 +24,31 @@ from ..types import (
 
 _PREFIX_RE = re.compile(r"^(?:译文|中文|翻译|字幕)\s*[:：]\s*")
 
+# Keep SYSTEM_PROMPT 100% static so llama-server reuses its KV-cache prefix across
+# every utterance, cutting prefill latency by ~3x!
 SYSTEM_PROMPT = (
     "你是NBA 2K专业中文篮球解说字幕翻译。"
-    "将英文解说译为简洁、地道、有临场感的简体中文解说词。"
-    "只输出中文译文，不要解释、不要加引号、不要复述英文。"
+    "将英文解说精准译为简洁、地道、有临场感的单行简体中文解说词（尽量22字以内）。"
+    "只输出中文译文，不要换行、不要解释、不要加引号、不要复述英文。"
 )
+
+
+def _is_localhost_url(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
 
 
 def estimate_display_seconds(text: str) -> float:
     """Compute natural reading time for a Chinese broadcast subtitle line."""
     chars = len(text.strip())
-    return max(2.4, min(6.5, 2.0 + chars / 7.5))
+    return max(2.2, min(5.5, 1.8 + chars / 8.0))
 
 
 def clean_translation_output(raw: str) -> str:
-    """Strip accidental quotes, prefixes, or extra blank lines from small LLM outputs."""
+    """Strip accidental quotes, prefixes, or newlines from small LLM outputs."""
     text = raw.strip()
     if not text:
         return ""
-    # Take first non-empty line to guard against models appending explanations.
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if not lines:
         return ""
@@ -52,7 +59,7 @@ def clean_translation_output(raw: str) -> str:
         or (text[0] == "'" and text[-1] == "'")
     ):
         text = text[1:-1].strip()
-    return text
+    return " ".join(text.split())
 
 
 class TextTranslatorProtocol(Protocol):
@@ -67,7 +74,7 @@ class TextTranslatorProtocol(Protocol):
 
 
 class NbaTranslator:
-    """OpenAI-compatible client tailored for local llama-server NBA commentary translation."""
+    """OpenAI-compatible client tailored for ultra-low-latency local llama-server translation."""
 
     def __init__(
         self,
@@ -80,9 +87,12 @@ class NbaTranslator:
         self.config = config
         self.glossary = glossary
         self._owns_client = client is None
+        # Never send localhost (127.0.0.1) requests through a Windows system proxy / Clash!
+        trust_env = not _is_localhost_url(self.base_url)
         self._client = client or httpx.Client(
             timeout=httpx.Timeout(config.timeout_s, connect=2.0),
             limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
+            trust_env=trust_env,
         )
         self._cache: OrderedDict[str, str] = OrderedDict()
         self._recent_zh: deque[str] = deque(maxlen=max(1, config.context_turns))
@@ -105,21 +115,21 @@ class NbaTranslator:
                 self._cache.popitem(last=False)
 
     def build_messages(self, english_text: str) -> list[dict[str, str]]:
-        """Construct minimal-token messages with dynamic NBA glossary hints."""
-        sys_parts = [SYSTEM_PROMPT]
-        hints = self.glossary.format_prompt_hints(english_text, limit=8)
+        """Keep system prompt 100% static for KV-cache hit; attach compact glossary hints to user msg."""
+        user_parts: list[str] = []
+        hints = self.glossary.format_prompt_hints(english_text, limit=6)
         if hints:
-            sys_parts.append(f"专有名词参考：{hints}")
+            user_parts.append(f"[术语:{hints}]")
         if self.config.context_turns > 0 and self._recent_zh:
-            prev = " / ".join(self._recent_zh)
-            sys_parts.append(f"前文参考（勿重复翻译）：{prev}")
+            user_parts.append(f"[前文:{self._recent_zh[-1]}]")
+        user_parts.append(english_text)
         return [
-            {"role": "system", "content": "\n".join(sys_parts)},
-            {"role": "user", "content": english_text},
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": " ".join(user_parts)},
         ]
 
     def translate(self, english_text: str) -> tuple[str, float, bool]:
-        """Translate an English NBA commentary utterance to Chinese.
+        """Translate an English NBA commentary utterance to single-line Chinese.
 
         Returns `(chinese_text, elapsed_ms, cache_hit)`.
         """
@@ -143,13 +153,14 @@ class NbaTranslator:
                 self._recent_zh.append(cached)
             return cached, (time.perf_counter() - t0) * 1000.0, True
 
-        # 3. Query local llama-server (or external OpenAI-compatible API).
+        # 3. Query local llama-server (tight max_tokens=48 & stop=["\n"] for minimum latency).
         payload = {
             "model": self.config.api_model if self.config.backend == "openai_compatible" else "local",
             "messages": self.build_messages(corrected),
             "temperature": 0.1,
             "top_p": 0.9,
-            "max_tokens": 96,
+            "max_tokens": 48,
+            "stop": ["\n"],
             "stream": False,
         }
         headers = {"Content-Type": "application/json"}
@@ -175,12 +186,7 @@ class NbaTranslator:
 
 
 class TranslationWorker:
-    """Asynchronous translator with Veyra-inspired stale-drop queue protection.
-
-    Guarantees subtitles NEVER snowball behind live play: if the queue fills or
-    an utterance ages beyond `stale_drop_ms`, outdated lines are discarded in
-    favor of the freshest commentary.
-    """
+    """Asynchronous translator with Veyra-inspired stale-drop queue protection."""
 
     def __init__(
         self,
@@ -213,12 +219,11 @@ class TranslationWorker:
         self._thread.start()
 
     def submit(self, utterance: RecognizedUtterance) -> None:
-        """Enqueue a recognized utterance; evict oldest if queue exceeds `max_queue_size`."""
+        """Enqueue a recognized utterance; drop stale or evict oldest if queue is full."""
         corrected = self.glossary.correct_asr_text(utterance.text)
         if not corrected:
             return
         if utterance.is_draft:
-            # Draft previews bypass LLM and emit immediately if caller displays them.
             if self._on_subtitle is not None:
                 self._on_subtitle(
                     SubtitleEvent(

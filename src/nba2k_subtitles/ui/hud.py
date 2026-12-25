@@ -75,7 +75,7 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
         QTimer,
         Signal,
     )
-    from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap
+    from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics, QIcon, QPainter, QPixmap
     from PySide6.QtWidgets import (
         QApplication,
         QCheckBox,
@@ -87,7 +87,6 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
         QFormLayout,
         QFrame,
         QGraphicsDropShadowEffect,
-        QGraphicsOpacityEffect,
         QHBoxLayout,
         QLabel,
         QLineEdit,
@@ -95,6 +94,7 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
         QMessageBox,
         QProgressDialog,
         QPushButton,
+        QSizePolicy,
         QSpinBox,
         QSystemTrayIcon,
         QVBoxLayout,
@@ -124,7 +124,7 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
         return QIcon(pm)
 
     class SubtitleHudWindow(QWidget):
-        """Frameless translucent subtitle card styled after Veyra GameSub."""
+        """Frameless single-line translucent subtitle bar styled after Veyra GameSub."""
 
         def __init__(self, cfg: AppConfig) -> None:
             super().__init__(None)
@@ -136,15 +136,17 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             self.setWindowTitle("NBA 2K27 实时解说字幕")
             self.setAttribute(Qt.WA_TranslucentBackground, True)
             self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+            self.setWindowOpacity(0.0)
             self._apply_window_flags()
 
             outer = QVBoxLayout(self)
-            outer.setContentsMargins(12, 12, 12, 12)
+            outer.setContentsMargins(10, 8, 10, 8)
+            outer.setSizeConstraint(QVBoxLayout.SetFixedSize)
 
             self.card = QFrame(self)
             self.card.setObjectName("subtitleCard")
             card_layout = QHBoxLayout(self.card)
-            card_layout.setContentsMargins(14, 10, 18, 10)
+            card_layout.setContentsMargins(14, 9, 16, 9)
             card_layout.setSpacing(12)
 
             self.accent_bar = QFrame(self.card)
@@ -153,37 +155,41 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
 
             text_col = QVBoxLayout()
             text_col.setContentsMargins(0, 0, 0, 0)
-            text_col.setSpacing(4)
+            text_col.setSpacing(3)
 
+            # Strict single-line labels (setWordWrap(False)) prevent chaotic wrapping.
             self.primary_label = QLabel("", self.card)
-            self.primary_label.setWordWrap(True)
+            self.primary_label.setWordWrap(False)
+            self.primary_label.setTextFormat(Qt.PlainText)
             self.primary_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            self.primary_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
             shadow = QGraphicsDropShadowEffect(self.primary_label)
-            shadow.setBlurRadius(6)
+            shadow.setBlurRadius(5)
             shadow.setOffset(0, 1)
             shadow.setColor(QColor(0, 0, 0, 220))
             self.primary_label.setGraphicsEffect(shadow)
             text_col.addWidget(self.primary_label)
 
             self.secondary_label = QLabel("", self.card)
-            self.secondary_label.setWordWrap(True)
+            self.secondary_label.setWordWrap(False)
+            self.secondary_label.setTextFormat(Qt.PlainText)
             self.secondary_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            self.secondary_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
             self.secondary_label.hide()
             text_col.addWidget(self.secondary_label)
 
-            card_layout.addLayout(text_col, stretch=1)
+            card_layout.addLayout(text_col)
 
             self.meta_label = QLabel("", self.card)
+            self.meta_label.setWordWrap(False)
             self.meta_label.setAlignment(Qt.AlignRight | Qt.AlignBottom)
             card_layout.addWidget(self.meta_label)
 
             outer.addWidget(self.card)
 
-            self._opacity_effect = QGraphicsOpacityEffect(self.card)
-            self._opacity_effect.setOpacity(0.0)
-            self.card.setGraphicsEffect(self._opacity_effect)
-
-            self._fade_anim = QPropertyAnimation(self._opacity_effect, b"opacity", self)
+            # Animate top-level windowOpacity instead of a nested QGraphicsOpacityEffect
+            # to avoid Qt6 QPainter conflicts with primary_label's drop shadow.
+            self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
             self._fade_anim.setEasingCurve(QEasingCurve.OutCubic)
 
             self._hide_timer = QTimer(self)
@@ -206,10 +212,51 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             self.show()
             _apply_win32_click_through(int(self.winId()), not unlocked)
             if unlocked:
-                self.show_text("拖动此字幕条到合适位置，再从托盘菜单点击「锁定位置」", "", "拖动模式", 12.0)
+                self.show_text("拖动此字幕条到合适位置，再从托盘取消勾选「解锁拖动定位」", "", "拖动模式", 12.0)
             else:
                 self.save_anchor_position()
                 self.show_text("字幕位置已锁定（点击穿透已开启）", "", "已锁定", 2.2)
+
+        def _max_text_width(self) -> int:
+            screen = QApplication.primaryScreen()
+            screen_cap = int(screen.availableGeometry().width() * 0.86) if screen else 1360
+            return max(480, min(int(self.cfg.hud.max_width), screen_cap) - 96)
+
+        def _apply_label_font_and_text(
+            self,
+            label: QLabel,
+            text: str,
+            color: str,
+            base_px: int,
+            bold: bool = False,
+        ) -> None:
+            single = " ".join(text.split())
+            if not single:
+                label.setText("")
+                return
+            max_px = self._max_text_width()
+            min_px = max(14, base_px - 8)
+            chosen_px = base_px
+            font = QFont(self.cfg.hud.font_family)
+            font.setWeight(QFont.Medium if bold else QFont.Normal)
+            for px in range(base_px, min_px - 1, -2):
+                font.setPixelSize(px)
+                if QFontMetrics(font).horizontalAdvance(single) <= max_px:
+                    chosen_px = px
+                    break
+                chosen_px = px
+            font.setPixelSize(chosen_px)
+            fm = QFontMetrics(font)
+            fitted = fm.elidedText(single, Qt.ElideRight, max_px) if fm.horizontalAdvance(single) > max_px else single
+            weight_css = "500" if bold else "400"
+            label.setStyleSheet(
+                f"color: {color};"
+                f"font-family: '{self.cfg.hud.font_family}', 'Microsoft YaHei', sans-serif;"
+                f"font-size: {chosen_px}px;"
+                f"font-weight: {weight_css};"
+                f"background: transparent;"
+            )
+            label.setText(fitted)
 
         def apply_style(self) -> None:
             hud = self.cfg.hud
@@ -220,25 +267,11 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
                 f"QFrame#subtitleCard {{"
                 f"  background-color: rgba(15, 17, 23, {bg_a});"
                 f"  border: 1px solid rgba(255, 255, 255, {border_a});"
-                f"  border-radius: 14px;"
+                f"  border-radius: 12px;"
                 f"}}"
             )
             self.accent_bar.setStyleSheet(
                 f"background-color: {hud.accent_color}; border-radius: 2px;"
-            )
-            self.primary_label.setStyleSheet(
-                f"color: {hud.text_color};"
-                f"font-family: '{hud.font_family}', 'Microsoft YaHei', sans-serif;"
-                f"font-size: {hud.font_size}px;"
-                f"font-weight: 500;"
-                f"background: transparent;"
-            )
-            sec_size = max(12, int(round(hud.font_size * 0.66)))
-            self.secondary_label.setStyleSheet(
-                f"color: {hud.secondary_color};"
-                f"font-family: '{hud.font_family}', 'Segoe UI', sans-serif;"
-                f"font-size: {sec_size}px;"
-                f"background: transparent;"
             )
             self.meta_label.setStyleSheet(
                 "color: rgba(212, 212, 216, 175);"
@@ -246,8 +279,16 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
                 "font-size: 11px;"
                 "background: transparent;"
             )
-            self.setMaximumWidth(max(420, int(hud.max_width)))
-            self.meta_label.setVisible(hud.show_latency_badge)
+            if self.primary_label.text():
+                self._apply_label_font_and_text(
+                    self.primary_label, self.primary_label.text(), hud.text_color, hud.font_size, bold=True
+                )
+            if self.secondary_label.text():
+                sec_size = max(13, int(round(hud.font_size * 0.65)))
+                self._apply_label_font_and_text(
+                    self.secondary_label, self.secondary_label.text(), hud.secondary_color, sec_size, bold=False
+                )
+            self.meta_label.setVisible(hud.show_latency_badge and bool(self.meta_label.text()))
             self.adjustSize()
 
         def reposition_from_config(self) -> None:
@@ -256,8 +297,9 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
                 return
             geom = screen.availableGeometry()
             self.adjustSize()
-            w = max(self.width(), 320)
-            h = max(self.height(), 64)
+            hint = self.sizeHint()
+            w = max(hint.width(), 160)
+            h = max(hint.height(), 48)
             cx = geom.x() + int(geom.width() * self.cfg.hud.anchor_x)
             cy = geom.y() + int(geom.height() * self.cfg.hud.anchor_y)
             x = max(geom.x() + 16, min(geom.right() - w - 16, cx - w // 2))
@@ -278,6 +320,14 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             mode = self.cfg.hud.display_mode
             if event.is_draft and mode == DisplayMode.CHINESE_ONLY.value:
                 return
+            if not event.is_draft:
+                m = event.metrics
+                _append_log(
+                    "SUB",
+                    f"#{event.utterance_id} VAD={m.vad_wait_ms:.0f}ms ASR={m.asr_ms:.0f}ms "
+                    f"LLM={m.translate_ms:.0f}ms 总计={m.total_ms:.0f}ms "
+                    f"{'[CACHE] ' if m.cache_hit else ''}| 中: {event.translation} | 英: {event.original}",
+                )
             if mode == DisplayMode.ENGLISH_ONLY.value:
                 primary, secondary = event.original, ""
             elif mode == DisplayMode.BILINGUAL.value:
@@ -299,14 +349,23 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             self.show_text(primary, secondary, badge, event.display_seconds)
 
         def show_text(self, primary: str, secondary: str, badge: str, duration_s: float) -> None:
-            self.primary_label.setText(primary)
-            if secondary:
-                self.secondary_label.setText(secondary)
+            hud = self.cfg.hud
+            self._apply_label_font_and_text(
+                self.primary_label, primary, hud.text_color, hud.font_size, bold=True
+            )
+            if secondary and secondary.strip():
+                sec_size = max(13, int(round(hud.font_size * 0.65)))
+                self._apply_label_font_and_text(
+                    self.secondary_label, secondary, hud.secondary_color, sec_size, bold=False
+                )
                 self.secondary_label.show()
             else:
+                self.secondary_label.setText("")
                 self.secondary_label.hide()
+
             self.meta_label.setText(badge)
-            self.meta_label.setVisible(bool(badge) and self.cfg.hud.show_latency_badge)
+            self.meta_label.setVisible(bool(badge) and hud.show_latency_badge)
+            self.card.adjustSize()
             self.adjustSize()
             self.reposition_from_config()
 
@@ -316,8 +375,8 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
 
             self._has_content = True
             self._fade_anim.stop()
-            self._fade_anim.setDuration(140)
-            self._fade_anim.setStartValue(self._opacity_effect.opacity())
+            self._fade_anim.setDuration(120)
+            self._fade_anim.setStartValue(self.windowOpacity())
             self._fade_anim.setEndValue(1.0)
             self._fade_anim.start()
             self._hide_timer.start(int(max(1.5, duration_s) * 1000))
@@ -327,8 +386,8 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
                 return
             self._has_content = False
             self._fade_anim.stop()
-            self._fade_anim.setDuration(240)
-            self._fade_anim.setStartValue(self._opacity_effect.opacity())
+            self._fade_anim.setDuration(220)
+            self._fade_anim.setStartValue(self.windowOpacity())
             self._fade_anim.setEndValue(0.0)
             self._fade_anim.start()
 

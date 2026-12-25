@@ -29,32 +29,35 @@ _HTML_TEMPLATE = """<!doctype html>
   .stage {
     position: fixed; left: 50%; bottom: 8%;
     transform: translateX(-50%);
-    max-width: min(92vw, 960px);
+    max-width: min(92vw, 1360px);
     display: flex; justify-content: center;
     pointer-events: none;
   }
   .card {
     display: flex; align-items: stretch; gap: 12px;
-    padding: 10px 20px 10px 14px;
-    border-radius: 14px;
+    padding: 9px 18px 9px 14px;
+    border-radius: 12px;
     background: rgba(15, 17, 23, __ALPHA__);
     border: 1px solid rgba(255, 255, 255, 0.12);
     box-shadow: 0 8px 28px rgba(0, 0, 0, 0.38);
     opacity: 0; transform: translateY(6px);
-    transition: opacity 160ms ease, transform 160ms ease;
+    transition: opacity 140ms ease, transform 140ms ease;
+    max-width: 100%;
   }
   .card.visible { opacity: 1; transform: translateY(0); }
   .accent {
     width: 4px; border-radius: 4px; background: __ACCENT__; flex-shrink: 0;
   }
-  .body { display: flex; flex-direction: column; gap: 4px; }
+  .body { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
   .primary {
-    color: #FAFAFA; font-size: __FONTSIZE__px; line-height: 1.35;
+    color: #FAFAFA; font-size: __FONTSIZE__px; line-height: 1.3;
     font-weight: 500; letter-spacing: 0.2px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85);
   }
   .secondary {
-    color: #D4D4D8; font-size: calc(__FONTSIZE__px * 0.68); line-height: 1.3;
+    color: #D4D4D8; font-size: calc(__FONTSIZE__px * 0.65); line-height: 1.25;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
   }
 </style>

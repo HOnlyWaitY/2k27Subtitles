@@ -93,3 +93,36 @@ def test_stale_drop_and_queue_eviction_prevent_lag_snowball():
 
     assert worker.dropped_stale >= 1
     assert [e.utterance_id for e in received] == [99]
+
+
+def test_pick_best_gpu_device_prefers_nvidia_over_igpu():
+    from nba2k_subtitles.translate.llama_server import pick_best_gpu_device
+
+    sample = (
+        "Available devices:\n"
+        "  Vulkan0: AMD Radeon(TM) Graphics (512 MiB, 512 MiB free)\n"
+        "  Vulkan1: NVIDIA GeForce RTX 5070 Ti (16303 MiB, 15000 MiB free)\n"
+    )
+    picked = pick_best_gpu_device(sample)
+    assert picked is not None
+    assert picked[0] == "Vulkan1"
+    assert "5070 Ti" in picked[1]
+
+
+def test_system_prompt_is_static_for_kv_cache_and_localhost_bypasses_proxy():
+    from nba2k_subtitles.translate.translator import SYSTEM_PROMPT, _is_localhost_url
+
+    cfg = AppConfig()
+    glossary = NbaGlossary(cfg.resolved_glossary_path(), cfg.glossary)
+    tr = NbaTranslator("http://127.0.0.1:5056/v1", cfg.translation, glossary)
+    try:
+        m1 = tr.build_messages("Curry hits a three!")
+        m2 = tr.build_messages("LeBron drives to the rim!")
+        assert m1[0]["content"] == SYSTEM_PROMPT
+        assert m2[0]["content"] == SYSTEM_PROMPT
+        assert "Curry=库里" in m1[1]["content"]
+        assert _is_localhost_url("http://127.0.0.1:5056/v1") is True
+        assert _is_localhost_url("https://api.openai.com/v1") is False
+    finally:
+        tr.close()
+

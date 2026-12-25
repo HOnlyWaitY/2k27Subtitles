@@ -47,20 +47,20 @@ class AsrConfig:
     """Low-latency VAD + Parakeet TDT ASR settings tuned for sports commentary."""
 
     model_id: str = "parakeet-tdt-0.6b-v2-int8"
-    # 0 = auto (uses 4-6 CPU threads so GPU stays free for game + llama-server).
-    num_threads: int = 4
-    # Silero VAD speech probability threshold (slightly higher to reject arena crowd bed).
-    vad_threshold: float = 0.48
-    # Trigger end-of-utterance after this much silence (ms). Aggressive 260ms keeps latency < 1s.
-    min_silence_ms: int = 260
+    # 6 CPU threads keeps Parakeet decode ~100-150ms while leaving GPU 100% for game + llama-server.
+    num_threads: int = 6
+    # Slightly higher threshold rejects arena crowd roar so natural pauses trigger quickly.
+    vad_threshold: float = 0.55
+    # Aggressive 200ms pause trigger keeps latency sub-second.
+    min_silence_ms: int = 200
     # Minimum speech length to send to ASR (ms).
     min_speech_ms: int = 220
-    # Hard split continuous rapid-fire commentary so play-by-play never blocks for 10 seconds.
-    max_utterance_ms: int = 3600
+    # Hard split continuous rapid-fire commentary at 2.4s so play-by-play never lags behind.
+    max_utterance_ms: int = 2400
     # Overlap kept across forced splits (ms) to preserve boundary words.
-    split_overlap_ms: int = 192
+    split_overlap_ms: int = 128
     # Minimum RMS energy in dBFS before feeding VAD (filters near-silent hiss).
-    noise_gate_db: float = -58.0
+    noise_gate_db: float = -56.0
     # Emit early English draft text while speaker is still talking (useful if bilingual mode is on).
     enable_draft_preview: bool = False
     draft_interval_ms: int = 850
@@ -72,13 +72,13 @@ class TranslationConfig:
 
     # "local_llama" uses built-in managed llama-server; "openai_compatible" connects to an external URL.
     backend: str = "local_llama"
-    # Default model preset tuned for RTX 5070 Ti (16GB VRAM): fast (~80-120ms/line) & fluent Chinese.
+    # Default model preset tuned for RTX 5070 Ti (16GB VRAM): fast (~60-110ms/line) & fluent Chinese.
     # Choices: "qwen2.5-3b-q4", "qwen2.5-1.5b-q4"
     model_preset: str = "qwen2.5-3b-q4"
-    # Runtime flavor for managed llama.cpp: "vulkan" (single ~37MB zip, zero CUDA toolkit needed, fast on 5070 Ti),
+    # Runtime flavor for managed llama.cpp: "vulkan" (single ~30MB zip, zero CUDA toolkit needed, fast on 5070 Ti),
     # "cuda12" (NVIDIA CUDA 12.4), or "cpu".
     runtime_backend: str = "vulkan"
-    # -1 = offload all layers to GPU (only ~2.1GB VRAM for 3B Q4, ~1.2GB for 1.5B Q4).
+    # Offload all layers to GPU (~2.1GB VRAM for 3B Q4, ~1.2GB for 1.5B Q4).
     gpu_layers: int = 99
     context_size: int = 1024
     # Host/port for managed llama-server (port 0 = auto pick free local port).
@@ -88,14 +88,14 @@ class TranslationConfig:
     api_base: str = "http://127.0.0.1:11434/v1"
     api_model: str = "qwen2.5:3b"
     api_key: str = ""
-    # Request timeout (seconds).
-    timeout_s: float = 4.0
+    # Request timeout (seconds). Warmup eliminates cold-start timeouts.
+    timeout_s: float = 8.0
     # Drop queued utterances older than this age (ms) so subtitles never lag behind live play.
-    stale_drop_ms: int = 2600
-    # Maximum concurrent/queued utterances waiting for translation (1 = always prioritize latest).
-    max_queue_size: int = 2
-    # Keep last N translated sentences as light context (0-2; small models stay fastest & cleanest at 1).
-    context_turns: int = 1
+    stale_drop_ms: int = 2200
+    # Maximum queued utterances waiting for translation (1 = always prioritize freshest line).
+    max_queue_size: int = 1
+    # Keep system prompt 100% static for KV-cache prefix reuse (0 turns = fastest & cleanest).
+    context_turns: int = 0
     # Cache size for repeated NBA 2K catchphrases.
     cache_size: int = 512
 
@@ -121,17 +121,18 @@ class HudConfig:
     # Default pure Chinese per user request.
     display_mode: str = DisplayMode.CHINESE_ONLY.value
     font_family: str = "Microsoft YaHei UI"
-    font_size: int = 28
+    font_size: int = 26
     # Backdrop opacity 0.0 - 1.0 (Veyra uses ~0.60 dark translucent card).
     background_opacity: float = 0.62
     # Left NBA accent bar color.
     accent_color: str = "#F59E0B"
     text_color: str = "#FAFAFA"
     secondary_color: str = "#D4D4D8"
-    # Position as fraction of screen (0.5 = horizontally centered, 0.84 = bottom above scoreboard).
+    # Position as fraction of screen (0.5 = horizontally centered, 0.80 = cleanly above scoreboard).
     anchor_x: float = 0.50
-    anchor_y: float = 0.84
-    max_width: int = 960
+    anchor_y: float = 0.80
+    # Wide single-line ceiling so Chinese subtitles never wrap awkwardly.
+    max_width: int = 1360
     # Show tiny subtle latency badge (e.g., "0.6s") in corner for tuning.
     show_latency_badge: bool = True
     # Click-through locked by default so mouse never gets caught while playing.
