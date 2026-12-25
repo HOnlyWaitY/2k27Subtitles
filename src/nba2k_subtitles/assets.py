@@ -81,30 +81,77 @@ SILERO_VAD_ASSET = AssetSpec(
     ),
 )
 
-PARAKEET_ASR_ASSET = AssetSpec(
-    asset_id="parakeet-tdt-0.6b-v2-int8",
-    display_name="Parakeet TDT 0.6B v2 英文语音识别模型 (~460 MB)",
-    relative_target="asr/parakeet-tdt-0.6b-v2-int8",
-    required_files=(
-        "asr/parakeet-tdt-0.6b-v2-int8/encoder.int8.onnx",
-        "asr/parakeet-tdt-0.6b-v2-int8/decoder.int8.onnx",
-        "asr/parakeet-tdt-0.6b-v2-int8/joiner.int8.onnx",
-        "asr/parakeet-tdt-0.6b-v2-int8/tokens.txt",
+PARAKEET_ASR_DIR = "asr/parakeet-tdt-0.6b-v2-int8"
+_PARAKEET_HF_REV = "84b478d541cdbf0c296a7ab5f1e20a6f8f998114"
+_PARAKEET_CN = f"https://hf-mirror.com/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/resolve/{_PARAKEET_HF_REV}"
+_PARAKEET_GL = f"https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/resolve/{_PARAKEET_HF_REV}"
+
+# Download Parakeet's 4 raw files directly from hf-mirror / HuggingFace instead of
+# a 482MB GitHub tar.bz2 through gh-proxy (faster, resumable per file, no bz2 truncation).
+PARAKEET_ASR_ASSETS: tuple[AssetSpec, ...] = (
+    AssetSpec(
+        asset_id="parakeet-encoder",
+        display_name="Parakeet TDT 0.6B 语音编码器 encoder.int8.onnx (~622 MB)",
+        relative_target=f"{PARAKEET_ASR_DIR}/encoder.int8.onnx",
+        required_files=(f"{PARAKEET_ASR_DIR}/encoder.int8.onnx",),
+        urls_global=(f"{_PARAKEET_GL}/encoder.int8.onnx",),
+        urls_china=(f"{_PARAKEET_CN}/encoder.int8.onnx",),
+        approx_mb=622,
+        file_checks=(
+            FileCheck(
+                f"{PARAKEET_ASR_DIR}/encoder.int8.onnx",
+                exact_bytes=652282309,
+                sha256="92a10bd9c23936ea0566c29f963bc57c2a5df4261b6a8921c39abea66557ca8b",
+            ),
+        ),
     ),
-    urls_global=(
-        "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2",
+    AssetSpec(
+        asset_id="parakeet-decoder",
+        display_name="Parakeet TDT 0.6B 语音解码器 decoder.int8.onnx (~7 MB)",
+        relative_target=f"{PARAKEET_ASR_DIR}/decoder.int8.onnx",
+        required_files=(f"{PARAKEET_ASR_DIR}/decoder.int8.onnx",),
+        urls_global=(f"{_PARAKEET_GL}/decoder.int8.onnx",),
+        urls_china=(f"{_PARAKEET_CN}/decoder.int8.onnx",),
+        approx_mb=7,
+        file_checks=(
+            FileCheck(
+                f"{PARAKEET_ASR_DIR}/decoder.int8.onnx",
+                exact_bytes=7257753,
+                sha256="4d097bae3bac5c96018d5293ba39f1b657296102b142affda40378f38b020f41",
+            ),
+        ),
     ),
-    urls_china=(
-        "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2",
+    AssetSpec(
+        asset_id="parakeet-joiner",
+        display_name="Parakeet TDT 0.6B 连接层 joiner.int8.onnx (~1.7 MB)",
+        relative_target=f"{PARAKEET_ASR_DIR}/joiner.int8.onnx",
+        required_files=(f"{PARAKEET_ASR_DIR}/joiner.int8.onnx",),
+        urls_global=(f"{_PARAKEET_GL}/joiner.int8.onnx",),
+        urls_china=(f"{_PARAKEET_CN}/joiner.int8.onnx",),
+        approx_mb=2,
+        file_checks=(
+            FileCheck(
+                f"{PARAKEET_ASR_DIR}/joiner.int8.onnx",
+                exact_bytes=1739080,
+                sha256="77a29f3e5ac7d37074e0af465391b80f314015d5b97f0f90c6c7767f1d56f428",
+            ),
+        ),
     ),
-    archive_format="tar.bz2",
-    strip_prefix="sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/",
-    approx_mb=460,
-    file_checks=(
-        FileCheck("asr/parakeet-tdt-0.6b-v2-int8/encoder.int8.onnx", min_bytes=500_000_000),
-        FileCheck("asr/parakeet-tdt-0.6b-v2-int8/decoder.int8.onnx", min_bytes=5_000_000),
-        FileCheck("asr/parakeet-tdt-0.6b-v2-int8/joiner.int8.onnx", min_bytes=1_000_000),
-        FileCheck("asr/parakeet-tdt-0.6b-v2-int8/tokens.txt", min_bytes=4_000),
+    AssetSpec(
+        asset_id="parakeet-tokens",
+        display_name="Parakeet TDT 0.6B 词表 tokens.txt (~9 KB)",
+        relative_target=f"{PARAKEET_ASR_DIR}/tokens.txt",
+        required_files=(f"{PARAKEET_ASR_DIR}/tokens.txt",),
+        urls_global=(f"{_PARAKEET_GL}/tokens.txt",),
+        urls_china=(f"{_PARAKEET_CN}/tokens.txt",),
+        approx_mb=1,
+        file_checks=(
+            FileCheck(
+                f"{PARAKEET_ASR_DIR}/tokens.txt",
+                exact_bytes=9384,
+                sha256="ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d",
+            ),
+        ),
     ),
 )
 
@@ -239,7 +286,7 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest().lower()
 
 
-def verify_file_check(root: Path, check: FileCheck) -> str | None:
+def verify_file_check(root: Path, check: FileCheck, *, check_hash: bool = True) -> str | None:
     """Return None if valid, or a human-readable failure reason."""
     p = root / check.rel_path
     if not p.is_file():
@@ -254,7 +301,7 @@ def verify_file_check(root: Path, check: FileCheck) -> str | None:
             head = fh.read(len(check.magic_prefix))
         if head != check.magic_prefix:
             return f"{check.rel_path} 文件头损坏（可能下载到了错误网页或镜像异常）"
-    if check.sha256:
+    if check_hash and check.sha256:
         actual = _sha256_file(p)
         if actual != check.sha256.lower():
             return f"{check.rel_path} SHA-256 校验不匹配（文件已损坏）"
@@ -269,7 +316,7 @@ class AssetManager:
         self.root = config.resolved_data_dir()
 
     def required_assets(self, include_windows_runtime: bool | None = None) -> list[AssetSpec]:
-        specs: list[AssetSpec] = [SILERO_VAD_ASSET, PARAKEET_ASR_ASSET]
+        specs: list[AssetSpec] = [SILERO_VAD_ASSET, *PARAKEET_ASR_ASSETS]
         if self.config.translation.backend == "local_llama":
             want_win = (sys.platform == "win32") if include_windows_runtime is None else include_windows_runtime
             if want_win:
@@ -285,17 +332,17 @@ class AssetManager:
             specs.append(TRANSLATION_MODELS[preset])
         return specs
 
-    def verify_asset(self, spec: AssetSpec) -> str | None:
+    def verify_asset(self, spec: AssetSpec, *, check_hash: bool = False) -> str | None:
         """Return None when asset is intact and ready, else describe what is missing/corrupt."""
         checks = spec.file_checks or tuple(FileCheck(rel_path=rel) for rel in spec.required_files)
         for chk in checks:
-            problem = verify_file_check(self.root, chk)
+            problem = verify_file_check(self.root, chk, check_hash=check_hash)
             if problem is not None:
                 return problem
         return None
 
     def is_asset_installed(self, spec: AssetSpec) -> bool:
-        return self.verify_asset(spec) is None
+        return self.verify_asset(spec, check_hash=False) is None
 
     def missing_assets(self, include_windows_runtime: bool | None = None) -> list[AssetSpec]:
         return [s for s in self.required_assets(include_windows_runtime) if not self.is_asset_installed(s)]
@@ -305,7 +352,7 @@ class AssetManager:
 
     def resolve_paths(self) -> ResolvedAssetPaths:
         vad_path = self.root / SILERO_VAD_ASSET.relative_target
-        parakeet_dir = self.root / PARAKEET_ASR_ASSET.relative_target
+        parakeet_dir = self.root / PARAKEET_ASR_DIR
 
         llama_exe: Path | None = None
         llm_gguf: Path | None = None
@@ -374,7 +421,7 @@ class AssetManager:
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     shutil.move(str(part_path), str(dest))
                     url_meta.unlink(missing_ok=True)
-                problem = self.verify_asset(spec)
+                problem = self.verify_asset(spec, check_hash=True)
                 if problem is not None:
                     # Remove corrupt file so next mirror downloads cleanly.
                     if not spec.archive_format:
@@ -383,7 +430,6 @@ class AssetManager:
                 return
             except Exception as exc:
                 last_err = exc
-                # Delete partial file on corruption/error before trying the next mirror.
                 if "校验失败" in str(exc) or "HTML" in str(exc) or "大小不符" in str(exc):
                     part_path.unlink(missing_ok=True)
                 if status_cb:

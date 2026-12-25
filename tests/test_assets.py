@@ -21,7 +21,10 @@ def test_asset_manager_rejects_corrupt_or_truncated_files(tmp_path: Path):
     missing = mgr.missing_assets(include_windows_runtime=True)
     ids = {m.asset_id for m in missing}
     assert "silero-vad" in ids
-    assert "parakeet-tdt-0.6b-v2-int8" in ids
+    assert "parakeet-encoder" in ids
+    assert "parakeet-decoder" in ids
+    assert "parakeet-joiner" in ids
+    assert "parakeet-tokens" in ids
     assert "llama-server-vulkan" in ids
     assert "qwen2.5-3b-q4" in ids
 
