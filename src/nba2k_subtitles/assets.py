@@ -160,7 +160,12 @@ LLAMA_RUNTIMES: dict[str, AssetSpec] = {
         asset_id="llama-server-vulkan",
         display_name=f"llama.cpp {LLAMA_CPP_TAG} Vulkan GPU 推理引擎 (~30 MB)",
         relative_target="runtime/llama-vulkan",
-        required_files=("runtime/llama-vulkan/llama-server.exe",),
+        required_files=(
+            "runtime/llama-vulkan/llama-server.exe",
+            "runtime/llama-vulkan/llama-server-impl.dll",
+            "runtime/llama-vulkan/llama.dll",
+            "runtime/llama-vulkan/ggml-vulkan.dll",
+        ),
         urls_global=(
             f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_TAG}/llama-{LLAMA_CPP_TAG}-bin-win-vulkan-x64.zip",
         ),
@@ -169,13 +174,22 @@ LLAMA_RUNTIMES: dict[str, AssetSpec] = {
         ),
         archive_format="zip",
         approx_mb=30,
-        file_checks=(FileCheck("runtime/llama-vulkan/llama-server.exe", min_bytes=500_000, magic_prefix=b"MZ"),),
+        file_checks=(
+            FileCheck("runtime/llama-vulkan/llama-server.exe", min_bytes=4_096, magic_prefix=b"MZ"),
+            FileCheck("runtime/llama-vulkan/llama-server-impl.dll", min_bytes=1_000_000, magic_prefix=b"MZ"),
+            FileCheck("runtime/llama-vulkan/llama.dll", min_bytes=1_000_000, magic_prefix=b"MZ"),
+            FileCheck("runtime/llama-vulkan/ggml-vulkan.dll", min_bytes=1_000_000, magic_prefix=b"MZ"),
+        ),
     ),
     "cuda12": AssetSpec(
         asset_id="llama-server-cuda12",
         display_name=f"llama.cpp {LLAMA_CPP_TAG} CUDA 12.4 GPU 推理引擎 (~60 MB)",
         relative_target="runtime/llama-cuda12",
-        required_files=("runtime/llama-cuda12/llama-server.exe",),
+        required_files=(
+            "runtime/llama-cuda12/llama-server.exe",
+            "runtime/llama-cuda12/llama-server-impl.dll",
+            "runtime/llama-cuda12/llama.dll",
+        ),
         urls_global=(
             f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_TAG}/llama-{LLAMA_CPP_TAG}-bin-win-cuda-12.4-x64.zip",
         ),
@@ -184,13 +198,21 @@ LLAMA_RUNTIMES: dict[str, AssetSpec] = {
         ),
         archive_format="zip",
         approx_mb=60,
-        file_checks=(FileCheck("runtime/llama-cuda12/llama-server.exe", min_bytes=500_000, magic_prefix=b"MZ"),),
+        file_checks=(
+            FileCheck("runtime/llama-cuda12/llama-server.exe", min_bytes=4_096, magic_prefix=b"MZ"),
+            FileCheck("runtime/llama-cuda12/llama-server-impl.dll", min_bytes=1_000_000, magic_prefix=b"MZ"),
+            FileCheck("runtime/llama-cuda12/llama.dll", min_bytes=1_000_000, magic_prefix=b"MZ"),
+        ),
     ),
     "cpu": AssetSpec(
         asset_id="llama-server-cpu",
         display_name=f"llama.cpp {LLAMA_CPP_TAG} CPU 推理引擎 (~25 MB)",
         relative_target="runtime/llama-cpu",
-        required_files=("runtime/llama-cpu/llama-server.exe",),
+        required_files=(
+            "runtime/llama-cpu/llama-server.exe",
+            "runtime/llama-cpu/llama-server-impl.dll",
+            "runtime/llama-cpu/llama.dll",
+        ),
         urls_global=(
             f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_TAG}/llama-{LLAMA_CPP_TAG}-bin-win-cpu-x64.zip",
         ),
@@ -199,7 +221,11 @@ LLAMA_RUNTIMES: dict[str, AssetSpec] = {
         ),
         archive_format="zip",
         approx_mb=25,
-        file_checks=(FileCheck("runtime/llama-cpu/llama-server.exe", min_bytes=500_000, magic_prefix=b"MZ"),),
+        file_checks=(
+            FileCheck("runtime/llama-cpu/llama-server.exe", min_bytes=4_096, magic_prefix=b"MZ"),
+            FileCheck("runtime/llama-cpu/llama-server-impl.dll", min_bytes=1_000_000, magic_prefix=b"MZ"),
+            FileCheck("runtime/llama-cpu/llama.dll", min_bytes=1_000_000, magic_prefix=b"MZ"),
+        ),
     ),
 }
 
