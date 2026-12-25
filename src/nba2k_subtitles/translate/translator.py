@@ -28,9 +28,17 @@ _PREFIX_RE = re.compile(r"^(?:译文|中文|翻译|字幕)\s*[:：]\s*")
 # every utterance, cutting prefill latency by ~3x!
 SYSTEM_PROMPT = (
     "你是NBA 2K专业中文篮球解说字幕翻译。"
-    "将英文解说精准译为简洁、地道、有临场感的单行简体中文解说词（尽量22字以内）。"
-    "只输出中文译文，不要换行、不要解释、不要加引号、不要复述英文。"
+    "将英文解说准确译为自然、地道、简练的单行简体中文（一般不超过26字）。"
+    "规则：1.必须只输出简体中文，严禁输出英文句子；"
+    "2.不要换行、不要解释、不要加引号；"
+    "3.准确翻译篮球时间与身高（如 two minutes into the second half=下半场刚打两分钟，1:44 left=还剩1分44秒，six foot seven=6尺7寸）；"
+    "4.若输入为长句的一部分，结合[上句]顺畅直译当前内容，不要重复翻译上句，也不要脑补无关内容。"
 )
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _has_chinese(text: str) -> bool:
+    return bool(_CJK_RE.search(text))
 
 
 def _is_localhost_url(url: str) -> bool:
@@ -95,7 +103,7 @@ class NbaTranslator:
             trust_env=trust_env,
         )
         self._cache: OrderedDict[str, str] = OrderedDict()
-        self._recent_zh: deque[str] = deque(maxlen=max(1, config.context_turns))
+        self._recent_en: deque[str] = deque(maxlen=max(1, config.context_turns))
         self._lock = threading.Lock()
 
     def _cache_get(self, key: str) -> str | None:
@@ -114,19 +122,40 @@ class NbaTranslator:
             while len(self._cache) > self.config.cache_size:
                 self._cache.popitem(last=False)
 
-    def build_messages(self, english_text: str) -> list[dict[str, str]]:
-        """Keep system prompt 100% static for KV-cache hit; attach compact glossary hints to user msg."""
+    def build_messages(self, english_text: str, *, force_chinese: bool = False) -> list[dict[str, str]]:
+        """Keep system prompt 100% static for KV-cache hit; attach compact hints/context to user msg."""
         user_parts: list[str] = []
         hints = self.glossary.format_prompt_hints(english_text, limit=6)
         if hints:
             user_parts.append(f"[术语:{hints}]")
-        if self.config.context_turns > 0 and self._recent_zh:
-            user_parts.append(f"[前文:{self._recent_zh[-1]}]")
+        if self.config.context_turns > 0 and self._recent_en:
+            user_parts.append(f"[上句:{self._recent_en[-1]}]")
+        if force_chinese:
+            user_parts.append("请务必翻译成简体中文：")
         user_parts.append(english_text)
         return [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": " ".join(user_parts)},
         ]
+
+    def _query_llm(self, messages: list[dict[str, str]]) -> str:
+        payload = {
+            "model": self.config.api_model if self.config.backend == "openai_compatible" else "local",
+            "messages": messages,
+            "temperature": 0.1,
+            "top_p": 0.9,
+            "max_tokens": 56,
+            "stop": ["\n"],
+            "stream": False,
+        }
+        headers = {"Content-Type": "application/json"}
+        if self.config.api_key:
+            headers["Authorization"] = f"Bearer {self.config.api_key}"
+
+        resp = self._client.post(f"{self.base_url}/chat/completions", json=payload, headers=headers)
+        resp.raise_for_status()
+        data = resp.json()
+        return clean_translation_output(str(data["choices"][0]["message"]["content"]))
 
     def translate(self, english_text: str) -> tuple[str, float, bool]:
         """Translate an English NBA commentary utterance to single-line Chinese.
@@ -142,7 +171,7 @@ class NbaTranslator:
         instant = self.glossary.lookup_catchphrase(corrected)
         if instant is not None:
             if self.config.context_turns > 0:
-                self._recent_zh.append(instant)
+                self._recent_en.append(corrected)
             return instant, (time.perf_counter() - t0) * 1000.0, True
 
         # 2. LRU translation cache for repeated 2K lines.
@@ -150,34 +179,22 @@ class NbaTranslator:
         cached = self._cache_get(cache_key)
         if cached is not None:
             if self.config.context_turns > 0:
-                self._recent_zh.append(cached)
+                self._recent_en.append(corrected)
             return cached, (time.perf_counter() - t0) * 1000.0, True
 
-        # 3. Query local llama-server (tight max_tokens=48 & stop=["\n"] for minimum latency).
-        payload = {
-            "model": self.config.api_model if self.config.backend == "openai_compatible" else "local",
-            "messages": self.build_messages(corrected),
-            "temperature": 0.1,
-            "top_p": 0.9,
-            "max_tokens": 48,
-            "stop": ["\n"],
-            "stream": False,
-        }
-        headers = {"Content-Type": "application/json"}
-        if self.config.api_key:
-            headers["Authorization"] = f"Bearer {self.config.api_key}"
-
-        resp = self._client.post(f"{self.base_url}/chat/completions", json=payload, headers=headers)
-        resp.raise_for_status()
-        data = resp.json()
-        raw_content = data["choices"][0]["message"]["content"]
-        zh = clean_translation_output(str(raw_content))
+        # 3. Query local llama-server; retry once if small model mistakenly replies in English.
+        zh = self._query_llm(self.build_messages(corrected, force_chinese=False))
+        if zh and not _has_chinese(zh):
+            retry_zh = self._query_llm(self.build_messages(corrected, force_chinese=True))
+            if retry_zh and _has_chinese(retry_zh):
+                zh = retry_zh
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         if zh:
-            self._cache_put(cache_key, zh)
+            if _has_chinese(zh):
+                self._cache_put(cache_key, zh)
             if self.config.context_turns > 0:
-                self._recent_zh.append(zh)
+                self._recent_en.append(corrected)
         return zh, elapsed_ms, False
 
     def close(self) -> None:

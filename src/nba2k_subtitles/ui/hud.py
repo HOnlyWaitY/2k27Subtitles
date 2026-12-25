@@ -470,8 +470,9 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             form.addRow("音频监听设备:", self.device_combo)
 
             self.model_combo = QComboBox()
-            self.model_combo.addItem("Qwen2.5-3B Q4（推荐 5070 Ti，翻译最自然）", "qwen2.5-3b-q4")
-            self.model_combo.addItem("Qwen2.5-1.5B Q4（极速轻量，显存更小）", "qwen2.5-1.5b-q4")
+            self.model_combo.addItem("Qwen2.5-7B Q4（旗舰准确度，推荐 5070 Ti，约 4.4GB）", "qwen2.5-7b-q4")
+            self.model_combo.addItem("Qwen2.5-3B Q4（均衡极速，默认，约 2.0GB）", "qwen2.5-3b-q4")
+            self.model_combo.addItem("Qwen2.5-1.5B Q4（最省显存，约 1.1GB）", "qwen2.5-1.5b-q4")
             m_idx = self.model_combo.findData(cfg.translation.model_preset)
             if m_idx >= 0:
                 self.model_combo.setCurrentIndex(m_idx)

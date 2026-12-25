@@ -22,6 +22,15 @@ def test_phonetic_corrections_fix_common_asr_mistakes():
     assert "Wembanyama" in fixed
 
 
+def test_real_gameplay_phonetic_and_clock_corrections():
+    g = _glossary()
+    assert "Wembanyama" in g.correct_asr_text("Here's Wimon Yama.")
+    assert "Alex Sarr" in g.correct_asr_text("their young big man Alex Zarr.")
+    assert "Champagnie" in g.correct_asr_text("Rise to Champini.")
+    assert "down low" in g.correct_asr_text("Download.")
+    assert "1:44 left" in g.correct_asr_text("144 left in the third quarter.")
+
+
 def test_instant_catchphrase_lookup():
     g = _glossary()
     assert g.lookup_catchphrase("BANG!") == "有了！一箭穿心！"

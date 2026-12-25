@@ -1,11 +1,13 @@
 """Low-latency Silero VAD + sherpa-onnx Parakeet TDT 0.6B v2 ASR engine.
 
-Architecture closely follows Veyra-NRVideo's `AsrWorker.cpp` optimizations:
-- 512-sample (32 ms) Silero VAD framing at 16 kHz
-- Aggressive end-of-utterance pause threshold (260 ms) for sports commentary
-- Forced split at 3.6 s with 192 ms overlap so nonstop play-by-play never stalls
-- Bounded decode queue (drops oldest pending segment if CPU saturates)
-- Anti-hallucination filter against crowd/music-bed loops
+Architecture follows Veyra-NRVideo's `AsrWorker.cpp` smart utterance cutting:
+- 512-sample (32 ms) Silero VAD framing at 16 kHz with 192 ms pre-roll (never clips sentence starts)
+- Natural sentence pause split (`min_silence_ms = 240 ms`)
+- Soft clause split after `soft_split_ms = 2400 ms` on any brief ~128 ms breath pause
+- Smart energy-trough lookback split at `max_utterance_ms = 4200 ms`: scans the last
+  `cut_lookback_ms` (1100 ms) for the quietest natural word gap and carries remaining
+  audio cleanly into the next utterance (never chops words in half!)
+- Anti-hallucination and filler-word filter ("Yeah.", "Okay.", arena music loops)
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ from __future__ import annotations
 from collections import deque
 from pathlib import Path
 import queue
+import re
 import threading
 import time
 from typing import Callable, Protocol
@@ -23,6 +26,31 @@ from ..config import AsrConfig
 from ..types import AudioChunk, RecognizedUtterance, StatusCallback
 
 VAD_WINDOW_SAMPLES = 512  # 32 ms at 16 kHz
+
+# Standalone filler words from color commentators that spam the HUD ("好球"/"是的").
+_FILLER_ONLY = frozenset(
+    {
+        "yeah",
+        "yes",
+        "yep",
+        "yup",
+        "ok",
+        "okay",
+        "alright",
+        "all right",
+        "right",
+        "uh",
+        "um",
+        "oh",
+        "ah",
+        "hmm",
+        "mm",
+        "mhm",
+        "huh",
+        "wow",
+    }
+)
+_STRIP_PUNCT_RE = re.compile(r"[^a-z0-9'\s]+")
 
 
 class VadDetectorProtocol(Protocol):
@@ -52,16 +80,44 @@ def rms_dbfs(samples: np.ndarray) -> float:
     return 10.0 * float(np.log10(mean_sq))
 
 
+def find_quiet_cut_index(frames: list[np.ndarray], lookback_windows: int, min_prefix: int = 8) -> int:
+    """Find the lowest-energy 3-frame trough inside the tail `lookback_windows` of `frames`.
+
+    Cutting at a natural word/breath energy trough instead of the raw buffer end
+    prevents chopping words like "vary" -> "v" during continuous NBA commentary.
+    """
+    total = len(frames)
+    if total <= min_prefix + 4:
+        return total
+    start = max(min_prefix, total - max(4, lookback_windows))
+    end = total - 2
+    if start >= end:
+        return total
+
+    energies = [float(np.mean(np.square(f, dtype=np.float64))) for f in frames]
+    best_idx = end
+    best_score = float("inf")
+    for idx in range(start, end):
+        # 3-frame smoothed energy (~96 ms) picks genuine inter-word pauses over single zero-crossings.
+        e = energies[idx - 1] + energies[idx] + energies[idx + 1]
+        if e < best_score:
+            best_score = e
+            best_idx = idx + 1
+    return best_idx
+
+
 def is_valid_speech_text(text: str) -> bool:
-    """Filter empty noise and repeated hallucination loops (adapted from Veyra AsrWorker)."""
+    """Filter empty noise, standalone fillers, and repeated hallucination loops."""
     cleaned = text.strip()
     if not cleaned:
         return False
     if not any(ch.isalnum() for ch in cleaned):
         return False
-    # Reject single non-word character artifacts like "a" or "I" alone? Allow 2+ chars.
     alnum_count = sum(1 for ch in cleaned if ch.isalnum())
     if alnum_count < 2:
+        return False
+    norm = " ".join(_STRIP_PUNCT_RE.sub(" ", cleaned.lower()).split())
+    if norm in _FILLER_ONLY:
         return False
     # Reject exact 3x+ repeated chunks (common on arena music beds), both char- and word-level.
     compact = " ".join(cleaned.lower().split())
@@ -80,16 +136,17 @@ def is_valid_speech_text(text: str) -> bool:
 
 
 class SherpaSileroVad:
-    """Wrapper over sherpa-onnx Silero VAD returning per-window speech detection."""
+    """Wrapper over sherpa-onnx Silero VAD returning crisp per-window speech detection."""
 
-    def __init__(self, model_path: Path, threshold: float = 0.48, sample_rate: int = 16000) -> None:
+    def __init__(self, model_path: Path, threshold: float = 0.42, sample_rate: int = 16000) -> None:
         import sherpa_onnx
 
         cfg = sherpa_onnx.VadModelConfig()
         cfg.silero_vad.model = str(model_path)
         cfg.silero_vad.threshold = float(threshold)
-        cfg.silero_vad.min_silence_duration = 0.15
-        cfg.silero_vad.min_speech_duration = 0.08
+        # Keep internal Silero hangover tiny (60 ms) so our own VadAsrEngine controls pauses cleanly.
+        cfg.silero_vad.min_silence_duration = 0.06
+        cfg.silero_vad.min_speech_duration = 0.06
         cfg.silero_vad.window_size = VAD_WINDOW_SAMPLES
         cfg.sample_rate = sample_rate
         cfg.num_threads = 1
@@ -98,7 +155,6 @@ class SherpaSileroVad:
 
     def is_speech(self, frame_512: np.ndarray) -> bool:
         self._vad.accept_waveform(frame_512.tolist())
-        # Drain internal speech segment queue so buffer never grows unbounded.
         while not self._vad.empty():
             self._vad.pop()
         return bool(self._vad.is_speech_detected())
@@ -110,7 +166,7 @@ class SherpaSileroVad:
 class SherpaParakeetRecognizer:
     """Wrapper over sherpa-onnx Parakeet TDT 0.6B v2 (int8) English recognizer."""
 
-    def __init__(self, model_dir: Path, num_threads: int = 4) -> None:
+    def __init__(self, model_dir: Path, num_threads: int = 6) -> None:
         import sherpa_onnx
 
         encoder = model_dir / "encoder.int8.onnx"
@@ -142,7 +198,7 @@ class SherpaParakeetRecognizer:
 
 
 class VadAsrEngine:
-    """Streaming audio framer + low-latency VAD utterance cutter + background ASR worker."""
+    """Streaming audio framer + smart energy-trough VAD utterance cutter + background ASR worker."""
 
     def __init__(
         self,
@@ -159,17 +215,23 @@ class VadAsrEngine:
         self.max_pending = max(1, max_pending)
 
         self._window_ms = VAD_WINDOW_SAMPLES * 1000.0 / float(sample_rate)
-        self._min_silence_windows = max(1, int(round(config.min_silence_ms / self._window_ms)))
-        self._min_speech_windows = max(1, int(round(config.min_speech_ms / self._window_ms)))
+        self._min_silence_windows = max(2, int(round(config.min_silence_ms / self._window_ms)))
+        self._soft_silence_windows = max(2, min(self._min_silence_windows, 4))  # ~128 ms clause breath
+        self._min_speech_windows = max(2, int(round(config.min_speech_ms / self._window_ms)))
+        self._soft_speech_windows = max(
+            self._min_speech_windows + 4,
+            int(round(config.soft_split_ms / self._window_ms)),
+        )
         self._max_speech_windows = max(
-            self._min_speech_windows + 2,
+            self._soft_speech_windows + 4,
             int(round(config.max_utterance_ms / self._window_ms)),
         )
+        self._lookback_windows = max(6, int(round(config.cut_lookback_ms / self._window_ms)))
         self._overlap_windows = max(0, int(round(config.split_overlap_ms / self._window_ms)))
         self._draft_windows = max(4, int(round(config.draft_interval_ms / self._window_ms)))
 
-        # Keep 3 pre-roll windows (~96 ms) so word-initial consonants aren't clipped.
-        self._pre_roll: deque[np.ndarray] = deque(maxlen=3)
+        # Keep 6 pre-roll windows (192 ms) so quiet first syllables are never clipped.
+        self._pre_roll: deque[np.ndarray] = deque(maxlen=6)
         self._residual = np.empty(0, dtype=np.float32)
         self._speech_frames: list[np.ndarray] = []
         self._in_speech = False
@@ -230,7 +292,7 @@ class VadAsrEngine:
         with self._lock:
             if self._in_speech and len(self._speech_frames) >= self._min_speech_windows:
                 now = time.monotonic()
-                self._commit_segment(end_ts=now, vad_wait_ms=0.0, keep_overlap=False)
+                self._commit_segment(end_ts=now, vad_wait_ms=0.0, smart_trough_cut=False)
             self._reset_speech_buffer()
 
     def _reset_speech_buffer(self) -> None:
@@ -254,7 +316,6 @@ class VadAsrEngine:
             self._silence_count = 0
             self._windows_since_draft += 1
 
-            # Optional early draft preview while commentator keeps talking.
             if (
                 self.config.enable_draft_preview
                 and self._windows_since_draft >= self._draft_windows
@@ -264,35 +325,50 @@ class VadAsrEngine:
                 pcm = np.concatenate(self._speech_frames)
                 self._enqueue(pcm, self._speech_start_ts, ts, vad_wait_ms=0.0, is_draft=True)
 
-            # Forced split on nonstop play-by-play so latency stays bounded.
+            # Max monologue reached: cut at quietest natural word gap inside lookback window.
             if len(self._speech_frames) >= self._max_speech_windows:
-                self._commit_segment(end_ts=ts, vad_wait_ms=0.0, keep_overlap=True)
+                self._commit_segment(end_ts=ts, vad_wait_ms=0.0, smart_trough_cut=True)
         else:
             self._pre_roll.append(frame)
             if self._in_speech:
                 self._speech_frames.append(frame)
                 self._silence_count += 1
-                if self._silence_count >= self._min_silence_windows:
-                    # Trim excess trailing silence (keep 2 padding windows ~64 ms).
+                # If already past soft_split_ms (~2.4s), a brief 128ms breath pause is an ideal clause cut.
+                required_silence = (
+                    self._soft_silence_windows
+                    if len(self._speech_frames) >= self._soft_speech_windows
+                    else self._min_silence_windows
+                )
+                if self._silence_count >= required_silence:
                     trim = max(0, self._silence_count - 2)
                     if trim > 0 and len(self._speech_frames) > trim:
                         self._speech_frames = self._speech_frames[:-trim]
-                    speech_window_count = len(self._speech_frames)
-                    if speech_window_count >= self._min_speech_windows:
+                    if len(self._speech_frames) >= self._min_speech_windows:
                         vad_wait_ms = self._silence_count * self._window_ms
-                        self._commit_segment(end_ts=ts, vad_wait_ms=vad_wait_ms, keep_overlap=False)
+                        self._commit_segment(end_ts=ts, vad_wait_ms=vad_wait_ms, smart_trough_cut=False)
                     else:
                         self._reset_speech_buffer()
 
-    def _commit_segment(self, end_ts: float, vad_wait_ms: float, keep_overlap: bool) -> None:
-        pcm = np.concatenate(self._speech_frames)
+    def _commit_segment(self, end_ts: float, vad_wait_ms: float, smart_trough_cut: bool) -> None:
         start_ts = self._speech_start_ts
-        if keep_overlap and self._overlap_windows > 0:
-            self._speech_frames = self._speech_frames[-self._overlap_windows :]
+        if smart_trough_cut:
+            cut_idx = find_quiet_cut_index(
+                self._speech_frames,
+                lookback_windows=self._lookback_windows,
+                min_prefix=self._min_speech_windows,
+            )
+            emit_frames = self._speech_frames[:cut_idx]
+            carry_start = max(0, cut_idx - min(2, self._overlap_windows))
+            tail_frames = self._speech_frames[carry_start:]
+            pcm = np.concatenate(emit_frames)
+            # Keep tail audio seamlessly as the beginning of the next utterance!
+            self._speech_frames = list(tail_frames)
+            self._in_speech = bool(self._speech_frames)
             self._speech_start_ts = end_ts
             self._silence_count = 0
             self._windows_since_draft = 0
         else:
+            pcm = np.concatenate(self._speech_frames)
             self._reset_speech_buffer()
         self._enqueue(pcm, start_ts, end_ts, vad_wait_ms=vad_wait_ms, is_draft=False)
 
@@ -304,7 +380,6 @@ class VadAsrEngine:
         vad_wait_ms: float,
         is_draft: bool,
     ) -> None:
-        # Drop oldest pending final segment if decode queue backs up (never snowball lag).
         while self._queue.qsize() >= self.max_pending:
             try:
                 dropped = self._queue.get_nowait()

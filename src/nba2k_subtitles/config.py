@@ -44,23 +44,27 @@ class AudioConfig:
 
 @dataclass
 class AsrConfig:
-    """Low-latency VAD + Parakeet TDT ASR settings tuned for sports commentary."""
+    """Low-latency VAD + Parakeet TDT ASR settings with smart energy-trough splitting."""
 
     model_id: str = "parakeet-tdt-0.6b-v2-int8"
-    # 6 CPU threads keeps Parakeet decode ~100-150ms while leaving GPU 100% for game + llama-server.
+    # 6 CPU threads keeps Parakeet decode ~90-120ms while leaving GPU 100% for game + llama-server.
     num_threads: int = 6
-    # Slightly higher threshold rejects arena crowd roar so natural pauses trigger quickly.
-    vad_threshold: float = 0.55
-    # Aggressive 200ms pause trigger keeps latency sub-second.
-    min_silence_ms: int = 200
+    # Balanced threshold captures quiet sentence starts cleanly without clipping first words.
+    vad_threshold: float = 0.42
+    # Clean end-of-sentence pause (ms).
+    min_silence_ms: int = 240
     # Minimum speech length to send to ASR (ms).
-    min_speech_ms: int = 220
-    # Hard split continuous rapid-fire commentary at 2.4s so play-by-play never lags behind.
-    max_utterance_ms: int = 2400
-    # Overlap kept across forced splits (ms) to preserve boundary words.
+    min_speech_ms: int = 250
+    # After 2.4s of continuous speech, split at the first brief natural pause (~128ms).
+    soft_split_ms: int = 2400
+    # Maximum monologue length before energy-trough lookback split (matches Veyra's 4.2s Parakeet cap).
+    max_utterance_ms: int = 4200
+    # Lookback window (ms) to find the quietest natural word gap instead of chopping mid-word.
+    cut_lookback_ms: int = 1100
+    # Overlap kept across splits (ms) to protect boundary consonants.
     split_overlap_ms: int = 128
-    # Minimum RMS energy in dBFS before feeding VAD (filters near-silent hiss).
-    noise_gate_db: float = -56.0
+    # Minimum RMS energy in dBFS before feeding VAD (filters dead silence without clipping soft words).
+    noise_gate_db: float = -62.0
     # Emit early English draft text while speaker is still talking (useful if bilingual mode is on).
     enable_draft_preview: bool = False
     draft_interval_ms: int = 850
@@ -72,13 +76,13 @@ class TranslationConfig:
 
     # "local_llama" uses built-in managed llama-server; "openai_compatible" connects to an external URL.
     backend: str = "local_llama"
-    # Default model preset tuned for RTX 5070 Ti (16GB VRAM): fast (~60-110ms/line) & fluent Chinese.
-    # Choices: "qwen2.5-3b-q4", "qwen2.5-1.5b-q4"
+    # Default model preset: "qwen2.5-3b-q4" (~45ms/line) or "qwen2.5-7b-q4" (~90ms/line, best accuracy on 5070 Ti),
+    # or "qwen2.5-1.5b-q4" (lightest).
     model_preset: str = "qwen2.5-3b-q4"
     # Runtime flavor for managed llama.cpp: "vulkan" (single ~30MB zip, zero CUDA toolkit needed, fast on 5070 Ti),
     # "cuda12" (NVIDIA CUDA 12.4), or "cpu".
     runtime_backend: str = "vulkan"
-    # Offload all layers to GPU (~2.1GB VRAM for 3B Q4, ~1.2GB for 1.5B Q4).
+    # Offload all layers to GPU (~2.1GB VRAM for 3B Q4, ~4.7GB for 7B Q4).
     gpu_layers: int = 99
     context_size: int = 1024
     # Host/port for managed llama-server (port 0 = auto pick free local port).
@@ -91,11 +95,11 @@ class TranslationConfig:
     # Request timeout (seconds). Warmup eliminates cold-start timeouts.
     timeout_s: float = 8.0
     # Drop queued utterances older than this age (ms) so subtitles never lag behind live play.
-    stale_drop_ms: int = 2200
-    # Maximum queued utterances waiting for translation (1 = always prioritize freshest line).
-    max_queue_size: int = 1
-    # Keep system prompt 100% static for KV-cache prefix reuse (0 turns = fastest & cleanest).
-    context_turns: int = 0
+    stale_drop_ms: int = 2400
+    # Maximum queued utterances waiting for translation (2 keeps back-to-back split halves intact).
+    max_queue_size: int = 2
+    # Pass 1 previous line inside the user message (keeps SYSTEM_PROMPT 100% static for KV-cache!).
+    context_turns: int = 1
     # Cache size for repeated NBA 2K catchphrases.
     cache_size: int = 512
 

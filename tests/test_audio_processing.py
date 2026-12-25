@@ -52,5 +52,20 @@ def test_speech_anti_hallucination_filter():
     assert is_valid_speech_text("Curry for three!") is True
     assert is_valid_speech_text("   ... !? ") is False
     assert is_valid_speech_text("a") is False
+    assert is_valid_speech_text("Yeah.") is False
+    assert is_valid_speech_text("Okay.") is False
     # Repeated music-bed hallucination loop rejected.
     assert is_valid_speech_text("thank you thank you thank you ") is False
+
+
+def test_find_quiet_cut_index_picks_lowest_energy_word_gap():
+    from nba2k_subtitles.audio.vad_asr import find_quiet_cut_index
+
+    # 30 loud frames with a quiet 3-frame pause around indices 20-22.
+    frames = [np.full(512, 0.5, dtype=np.float32) for _ in range(30)]
+    for i in (20, 21, 22):
+        frames[i] = np.full(512, 0.01, dtype=np.float32)
+
+    cut = find_quiet_cut_index(frames, lookback_windows=15, min_prefix=8)
+    assert 20 <= cut <= 23
+

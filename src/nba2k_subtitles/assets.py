@@ -246,9 +246,29 @@ LLAMA_CUDA12_RUNTIME_DLLS = AssetSpec(
 )
 
 TRANSLATION_MODELS: dict[str, AssetSpec] = {
+    "qwen2.5-7b-q4": AssetSpec(
+        asset_id="qwen2.5-7b-q4",
+        display_name="Qwen2.5-7B-Instruct Q4_K_M 旗舰翻译模型 (~4.36 GB，5070 Ti 最佳准确度)",
+        relative_target="llm/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+        required_files=("llm/Qwen2.5-7B-Instruct-Q4_K_M.gguf",),
+        urls_global=(
+            "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+        ),
+        urls_china=(
+            "https://hf-mirror.com/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+        ),
+        approx_mb=4466,
+        file_checks=(
+            FileCheck(
+                "llm/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+                exact_bytes=4683074240,
+                magic_prefix=b"GGUF",
+            ),
+        ),
+    ),
     "qwen2.5-3b-q4": AssetSpec(
         asset_id="qwen2.5-3b-q4",
-        display_name="Qwen2.5-3B-Instruct Q4_K_M 本地翻译模型 (~1.96 GB，推荐 5070 Ti)",
+        display_name="Qwen2.5-3B-Instruct Q4_K_M 均衡翻译模型 (~1.96 GB，速度极快)",
         relative_target="llm/qwen2.5-3b-instruct-q4_k_m.gguf",
         required_files=("llm/qwen2.5-3b-instruct-q4_k_m.gguf",),
         urls_global=(

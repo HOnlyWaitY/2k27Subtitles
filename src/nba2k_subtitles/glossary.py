@@ -12,6 +12,7 @@ from .config import GlossaryConfig
 
 _PUNCT_RE = re.compile(r"[^a-z0-9'\s-]+")
 _SPACE_RE = re.compile(r"\s+")
+_CLOCK_RE = re.compile(r"\b([1-9]|1[0-2])([0-5]\d)\s+(left|remaining|to go)\b", re.IGNORECASE)
 
 
 def normalize_phrase(text: str) -> str:
@@ -89,12 +90,13 @@ class NbaGlossary:
         ]
 
     def correct_asr_text(self, text: str) -> str:
-        """Apply phonetic post-corrections to common ASR mistakes on NBA names/slang."""
+        """Apply phonetic post-corrections and NBA game-clock normalization."""
         corrected = text.strip()
         if not corrected:
             return ""
         for pat, replacement in self.phonetic_corrections:
             corrected = pat.sub(replacement, corrected)
+        corrected = _CLOCK_RE.sub(r"\1:\2 \3", corrected)
         return _SPACE_RE.sub(" ", corrected).strip()
 
     def lookup_catchphrase(self, text: str) -> str | None:

@@ -126,3 +126,22 @@ def test_system_prompt_is_static_for_kv_cache_and_localhost_bypasses_proxy():
     finally:
         tr.close()
 
+
+def test_translator_retries_when_model_replies_in_english():
+    cfg = AppConfig()
+    glossary = NbaGlossary(cfg.resolved_glossary_path(), cfg.glossary)
+    responses = iter(["Davis tough to stop when firing", "戴维斯手感火热时根本防不住"])
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": next(responses)}}]})
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    tr = NbaTranslator("http://127.0.0.1:9999/v1", cfg.translation, glossary, client=client)
+    try:
+        zh, _, hit = tr.translate("It is tough to contain Davis when he is on a roll.")
+        assert hit is False
+        assert zh == "戴维斯手感火热时根本防不住"
+    finally:
+        client.close()
+
+

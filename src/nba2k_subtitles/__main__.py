@@ -210,7 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("doctor", help="检查 Python 依赖、模型资产和配置状态")
 
     dl = sub.add_parser("download", help="下载离线语音识别模型、llama-server 与本地翻译模型")
-    dl.add_argument("--model-preset", choices=["qwen2.5-3b-q4", "qwen2.5-1.5b-q4"], help="本地翻译模型规格")
+    dl.add_argument("--model-preset", choices=["qwen2.5-7b-q4", "qwen2.5-3b-q4", "qwen2.5-1.5b-q4"], help="本地翻译模型规格")
     dl.add_argument("--runtime", choices=["vulkan", "cuda12", "cpu"], help="llama.cpp 后端类型")
     dl.add_argument("--no-china-mirrors", action="store_true", help="优先直连 GitHub / HuggingFace")
 
