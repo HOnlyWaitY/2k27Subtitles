@@ -1,6 +1,16 @@
-"""Phase 1 SubtitleProvider: WASAPI/WAV Audio -> Silero VAD -> Parakeet ASR -> Local LLM."""
+"""Unified Phase 1 + Phase 2 SubtitleProvider.
+
+Shares a single Parakeet TDT recognizer and a single local llama-server across:
+- Phase 2 (preferred when `tools/xaudio2_bridge/xaudio2_9redist.dll` is installed):
+  Direct zero-noise XAudio2.9 mono dry stems (`S8` commentary + `S5` arena PA/DJ)
+  over Windows Named Pipe + local SQLite `DryStemCache` (0ms repeat lookups).
+- Phase 1 (automatic seamless fallback when XAudio2 pipe is not connected):
+  WASAPI loopback / WAV -> Silero VAD -> Parakeet ASR -> Local LLM.
+"""
 
 from __future__ import annotations
+
+import sys
 
 from ..assets import AssetManager
 from ..audio.capture import AudioSource, create_audio_source
@@ -11,6 +21,7 @@ from ..audio.vad_asr import (
     VadAsrEngine,
     VadDetectorProtocol,
 )
+from ..cache.dry_stem_cache import DryStemCache
 from ..config import AppConfig
 from ..glossary import NbaGlossary
 from ..translate.llama_server import ManagedLlamaServer
@@ -20,15 +31,17 @@ from ..translate.translator import (
     TranslationWorker,
 )
 from ..types import (
+    AudioChunk,
     ProviderKind,
     StatusCallback,
     SubtitleCallback,
     SubtitleProvider,
 )
+from .xaudio2_provider import DryStemSessionProcessor, XAudio2NamedPipeBridge
 
 
 class LiveAsrSubtitleProvider(SubtitleProvider):
-    """End-to-end Phase 1 provider optimized for RTX 5070 Ti low-latency local play."""
+    """End-to-end Phase 1 + Phase 2 provider optimized for RTX 5070 Ti local play."""
 
     kind = ProviderKind.LIVE_ASR
 
@@ -52,7 +65,23 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
         self._asr_engine: VadAsrEngine | None = None
         self._llama_server: ManagedLlamaServer | None = None
         self._translator_worker: TranslationWorker | None = None
+        self._dry_cache: DryStemCache | None = None
+        self._dry_processor: DryStemSessionProcessor | None = None
+        self._xaudio2_bridge: XAudio2NamedPipeBridge | None = None
+        self._xaudio2_connected = False
         self._started = False
+
+    @property
+    def xaudio2_connected(self) -> bool:
+        return self._xaudio2_connected
+
+    def dry_stem_cache_count(self) -> int:
+        if self._dry_cache is None:
+            return 0
+        try:
+            return self._dry_cache.count()
+        except Exception:
+            return 0
 
     def start(
         self,
@@ -64,7 +93,7 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
         assets = AssetManager(self.config)
         paths = assets.resolve_paths()
 
-        # 1. Prepare translator (either injected mock, built-in llama-server, or external OpenAI API).
+        # 1. Prepare shared translator (either injected mock, built-in llama-server, or external OpenAI API).
         translator = self._injected_translator
         if translator is None:
             if self.config.translation.backend == "local_llama":
@@ -90,28 +119,7 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
                 glossary=self.glossary,
             )
 
-        self._translator_worker = TranslationWorker(
-            translator=translator,
-            glossary=self.glossary,
-            config=self.config.translation,
-        )
-        self._translator_worker.start(on_subtitle=on_subtitle, on_status=on_status)
-
-        # 2. Prepare VAD + Parakeet ASR engine.
-        vad = self._injected_vad
-        if vad is None:
-            if not paths.vad_model.exists():
-                raise FileNotFoundError(
-                    f"未找到 Silero VAD 模型 ({paths.vad_model})，请先运行：nba2k-subtitles download"
-                )
-            if on_status:
-                on_status("正在加载 Silero VAD 语音检测模型...")
-            vad = SherpaSileroVad(
-                model_path=paths.vad_model,
-                threshold=self.config.asr.vad_threshold,
-                sample_rate=self.config.audio.sample_rate,
-            )
-
+        # 2. Prepare shared Parakeet TDT recognizer (with active season BPE hotwords).
         recognizer = self._injected_recognizer
         if recognizer is None:
             if not (paths.parakeet_dir / "encoder.int8.onnx").exists():
@@ -135,33 +143,123 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
             if on_status and getattr(recognizer, "hotwords_active", False):
                 on_status(f"已启用 Parakeet BPE 球星热词偏置（{len(self.glossary.hotwords)} 词）")
 
-        self._asr_engine = VadAsrEngine(
-            config=self.config.asr,
-            vad=vad,
-            recognizer=recognizer,
-            sample_rate=self.config.audio.sample_rate,
+        source_mode = (self.config.audio.source_mode or "auto").lower()
+        want_xaudio2 = (
+            self._injected_audio is None
+            and sys.platform == "win32"
+            and source_mode in ("auto", "xaudio2")
         )
-        self._asr_engine.start(
-            on_utterance=self._translator_worker.submit,
-            on_status=on_status,
-        )
+        want_wasapi = self._injected_audio is not None or source_mode in ("auto", "wasapi")
 
-        # 3. Start audio source (WASAPI loopback or injected WAV file).
-        self._audio = self._injected_audio or create_audio_source(self.config.audio)
-        self._audio.start(
-            on_chunk=self._asr_engine.feed_chunk,
-            on_status=on_status,
-        )
+        # 3. Start Phase 2 XAudio2 dry-stem named-pipe server + SQLite cache (Windows).
+        if want_xaudio2:
+            if self.config.audio.enable_dry_stem_cache:
+                cache_path = self.config.resolved_data_dir() / "commentary_cache.sqlite3"
+                self._dry_cache = DryStemCache(cache_path)
+            self._dry_processor = DryStemSessionProcessor(
+                audio_config=self.config.audio,
+                recognizer=recognizer,
+                translator=translator,
+                glossary=self.glossary,
+                cache=self._dry_cache,
+            )
+            self._dry_processor.start(on_subtitle=on_subtitle, on_status=on_status)
+
+            def _on_conn_change(connected: bool) -> None:
+                self._xaudio2_connected = connected
+
+            self._xaudio2_bridge = XAudio2NamedPipeBridge(
+                pipe_name=self.config.audio.xaudio2_pipe_name,
+                processor=self._dry_processor,
+                on_connection_change=_on_conn_change,
+                on_status=on_status,
+            )
+            self._xaudio2_bridge.start()
+
+        # 4. Start Phase 1 WASAPI loopback / WAV pipeline (bypassed automatically while XAudio2 pipe is live).
+        if want_wasapi:
+            self._translator_worker = TranslationWorker(
+                translator=translator,
+                glossary=self.glossary,
+                config=self.config.translation,
+            )
+            self._translator_worker.start(on_subtitle=on_subtitle, on_status=on_status)
+
+            vad = self._injected_vad
+            if vad is None:
+                if not paths.vad_model.exists():
+                    raise FileNotFoundError(
+                        f"未找到 Silero VAD 模型 ({paths.vad_model})，请先运行：nba2k-subtitles download"
+                    )
+                if on_status:
+                    on_status("正在加载 Silero VAD 语音检测模型...")
+                vad = SherpaSileroVad(
+                    model_path=paths.vad_model,
+                    threshold=self.config.asr.vad_threshold,
+                    sample_rate=self.config.audio.sample_rate,
+                )
+
+            self._asr_engine = VadAsrEngine(
+                config=self.config.asr,
+                vad=vad,
+                recognizer=recognizer,
+                sample_rate=self.config.audio.sample_rate,
+            )
+            self._asr_engine.start(
+                on_utterance=self._translator_worker.submit,
+                on_status=on_status,
+            )
+
+            self._audio = self._injected_audio or create_audio_source(self.config.audio)
+
+            def _feed_wasapi_if_needed(chunk: AudioChunk) -> None:
+                if self._xaudio2_connected:
+                    return
+                if self._asr_engine is not None:
+                    self._asr_engine.feed_chunk(chunk)
+
+            self._audio.start(
+                on_chunk=_feed_wasapi_if_needed,
+                on_status=on_status,
+            )
+
         self._started = True
         if on_status:
-            on_status("NBA 2K27 实时解说字幕已就绪，正在监听音频...")
+            if want_xaudio2 and want_wasapi:
+                cache_n = self.dry_stem_cache_count()
+                on_status(
+                    f"字幕就绪：等待 XAudio2 纯净干声连接（缓存 {cache_n} 条，未连接时自动使用 WASAPI 监听）"
+                )
+            elif want_xaudio2:
+                cache_n = self.dry_stem_cache_count()
+                on_status(f"字幕就绪：仅 XAudio2 纯净干声模式（缓存 {cache_n} 条），启动离线 2K27 即自动连接")
+            else:
+                on_status("NBA 2K27 实时解说字幕已就绪，正在监听 WASAPI 音频...")
 
     def flush(self) -> None:
         if self._asr_engine is not None:
             self._asr_engine.flush()
+        if self._dry_processor is not None:
+            self._dry_processor.flush_all()
 
     def stop(self, drain: bool = False) -> None:
         self._started = False
+        self._xaudio2_connected = False
+        if self._xaudio2_bridge is not None:
+            try:
+                self._xaudio2_bridge.stop()
+            finally:
+                self._xaudio2_bridge = None
+        if self._dry_processor is not None:
+            try:
+                self._dry_processor.stop(drain=drain)
+            finally:
+                self._dry_processor = None
+        if self._dry_cache is not None:
+            try:
+                self._dry_cache.close()
+            finally:
+                self._dry_cache = None
         if self._audio is not None:
             try:
                 self._audio.stop()

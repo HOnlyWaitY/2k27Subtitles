@@ -40,6 +40,15 @@ class AudioConfig:
     center_weighted_mix: bool = True
     # Audio block size in milliseconds.
     chunk_ms: int = 32
+    # Phase 2 audio source mode: "auto" (prefer XAudio2 dry-stem bridge, auto-fallback WASAPI),
+    # "xaudio2" (dry-stem bridge only), or "wasapi" (Phase 1 speaker loopback only).
+    source_mode: str = "auto"
+    # Enable Arena PA / DJ subtitles from XAudio2 S5 submix in a separate HUD lane.
+    enable_pa_channel: bool = True
+    # Windows Named Pipe endpoint shared with tools/xaudio2_bridge/xaudio2_9redist.dll.
+    xaudio2_pipe_name: str = r"\\.\pipe\nba2k27_commentary_pcm"
+    # Persist recognized dry-stem translations in local SQLite for 0ms repeat lookups.
+    enable_dry_stem_cache: bool = True
 
 
 @dataclass
@@ -153,6 +162,12 @@ class HudConfig:
     web_overlay_port: int = 8765
     # Global hotkey label for toggling visibility.
     toggle_hotkey: str = "F9"
+    # Separate upper HUD lane for Arena PA / DJ (S5) so it never collides with commentary (S8).
+    show_pa_hud: bool = True
+    pa_accent_color: str = "#38BDF8"
+    pa_anchor_x: float = 0.50
+    pa_anchor_y: float = 0.14
+    pa_font_size: int = 22
 
 
 @dataclass

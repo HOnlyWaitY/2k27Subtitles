@@ -13,13 +13,13 @@ import queue
 import threading
 
 from ..config import HudConfig
-from ..types import DisplayMode, SubtitleEvent
+from ..types import DisplayMode, SubtitleChannel, SubtitleEvent
 
 _HTML_TEMPLATE = """<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
-<title>NBA 2K27 实时解说字幕</title>
+<title>NBA 2K27 实时解说与现场DJ字幕</title>
 <style>
   html, body {
     margin: 0; padding: 0; width: 100%; height: 100%;
@@ -30,6 +30,13 @@ _HTML_TEMPLATE = """<!doctype html>
     position: fixed; left: 50%; bottom: 8%;
     transform: translateX(-50%);
     max-width: min(92vw, 1360px);
+    display: flex; justify-content: center;
+    pointer-events: none;
+  }
+  .pa-stage {
+    position: fixed; left: 50%; top: 8%;
+    transform: translateX(-50%);
+    max-width: min(86vw, 1200px);
     display: flex; justify-content: center;
     pointer-events: none;
   }
@@ -44,9 +51,29 @@ _HTML_TEMPLATE = """<!doctype html>
     transition: opacity 140ms ease, transform 140ms ease;
     max-width: 100%;
   }
+  .card.pa-card {
+    padding: 7px 16px 7px 12px;
+    gap: 10px;
+    background: rgba(12, 22, 34, __ALPHA__);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    transform: translateY(-6px);
+  }
   .card.visible { opacity: 1; transform: translateY(0); }
   .accent {
     width: 4px; border-radius: 4px; background: __ACCENT__; flex-shrink: 0;
+  }
+  .pa-card .accent { background: __PA_ACCENT__; }
+  .pa-tag {
+    align-self: center;
+    color: #BAE6FD;
+    background: rgba(56, 189, 248, 0.18);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    border-radius: 6px;
+    padding: 2px 7px;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+    flex-shrink: 0;
   }
   .body { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
   .primary {
@@ -55,14 +82,26 @@ _HTML_TEMPLATE = """<!doctype html>
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85);
   }
+  .pa-card .primary { font-size: __PA_FONTSIZE__px; }
   .secondary {
     color: #D4D4D8; font-size: calc(__FONTSIZE__px * 0.65); line-height: 1.25;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
   }
+  .pa-card .secondary { font-size: calc(__PA_FONTSIZE__px * 0.65); }
 </style>
 </head>
 <body>
+<div class="pa-stage">
+  <div id="pa-card" class="card pa-card">
+    <div class="accent"></div>
+    <div class="pa-tag">现场DJ</div>
+    <div class="body">
+      <div id="pa-primary" class="primary"></div>
+      <div id="pa-secondary" class="secondary" style="display:none"></div>
+    </div>
+  </div>
+</div>
 <div class="stage">
   <div id="card" class="card">
     <div class="accent"></div>
@@ -73,24 +112,35 @@ _HTML_TEMPLATE = """<!doctype html>
   </div>
 </div>
 <script>
-  const card = document.getElementById('card');
-  const primary = document.getElementById('primary');
-  const secondary = document.getElementById('secondary');
-  let hideTimer = null;
+  const lanes = {
+    commentary: {
+      card: document.getElementById('card'),
+      primary: document.getElementById('primary'),
+      secondary: document.getElementById('secondary'),
+      timer: null,
+    },
+    pa: {
+      card: document.getElementById('pa-card'),
+      primary: document.getElementById('pa-primary'),
+      secondary: document.getElementById('pa-secondary'),
+      timer: null,
+    },
+  };
   const es = new EventSource('/events');
   es.onmessage = (ev) => {
     const data = JSON.parse(ev.data);
     if (!data.primary) return;
-    primary.textContent = data.primary;
+    const lane = data.channel === 'pa' ? lanes.pa : lanes.commentary;
+    lane.primary.textContent = data.primary;
     if (data.secondary) {
-      secondary.textContent = data.secondary;
-      secondary.style.display = 'block';
+      lane.secondary.textContent = data.secondary;
+      lane.secondary.style.display = 'block';
     } else {
-      secondary.style.display = 'none';
+      lane.secondary.style.display = 'none';
     }
-    card.classList.add('visible');
-    if (hideTimer) clearTimeout(hideTimer);
-    hideTimer = setTimeout(() => card.classList.remove('visible'), (data.display_seconds || 4.5) * 1000);
+    lane.card.classList.add('visible');
+    if (lane.timer) clearTimeout(lane.timer);
+    lane.timer = setTimeout(() => lane.card.classList.remove('visible'), (data.display_seconds || 4.5) * 1000);
   };
 </script>
 </body>
@@ -129,6 +179,8 @@ class WebOverlayServer:
                         _HTML_TEMPLATE.replace("__ALPHA__", f"{parent.hud_config.background_opacity:.2f}")
                         .replace("__ACCENT__", parent.hud_config.accent_color)
                         .replace("__FONTSIZE__", str(parent.hud_config.font_size))
+                        .replace("__PA_ACCENT__", parent.hud_config.pa_accent_color)
+                        .replace("__PA_FONTSIZE__", str(parent.hud_config.pa_font_size))
                     ).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -171,6 +223,8 @@ class WebOverlayServer:
     def publish(self, event: SubtitleEvent) -> None:
         if event.is_draft and self.hud_config.display_mode == DisplayMode.CHINESE_ONLY.value:
             return
+        if event.channel == SubtitleChannel.PA_DJ and not self.hud_config.show_pa_hud:
+            return
         mode = self.hud_config.display_mode
         if mode == DisplayMode.ENGLISH_ONLY.value:
             primary, secondary = event.original, ""
@@ -186,6 +240,8 @@ class WebOverlayServer:
         payload = json.dumps(
             {
                 "id": event.utterance_id,
+                "channel": event.channel.value,
+                "provider": event.provider.value,
                 "primary": primary,
                 "secondary": secondary,
                 "display_seconds": event.display_seconds,

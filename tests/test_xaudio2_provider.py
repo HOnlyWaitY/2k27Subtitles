@@ -1,0 +1,333 @@
+"""Unit tests for Phase 2 XAudio2 dry-stem wire protocol, dual-lane processor, arbiter, and web overlay."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import threading
+import time
+
+import numpy as np
+
+from nba2k_subtitles.cache.dry_stem_cache import DryStemCache
+from nba2k_subtitles.config import AudioConfig, GlossaryConfig, HudConfig
+from nba2k_subtitles.glossary import NbaGlossary
+from nba2k_subtitles.providers.xaudio2_provider import (
+    CH_COMMENTARY,
+    CH_PA_DJ,
+    FLAG_EOS,
+    MSG_AUDIO_CHUNK,
+    MSG_HELLO,
+    MSG_VOICE_CREATE,
+    MSG_VOICE_END,
+    MSG_VOICE_START,
+    DryStemSessionProcessor,
+    feed_binary_stream,
+    pack_pipe_packet,
+    resample_mono_to_16k,
+)
+from nba2k_subtitles.types import (
+    HybridArbiter,
+    LatencyMetrics,
+    ProviderKind,
+    SubtitleChannel,
+    SubtitleEvent,
+)
+from nba2k_subtitles.ui.web_overlay import WebOverlayServer
+
+
+class _CountingAsr:
+    def __init__(self, responses: list[str]) -> None:
+        self.responses = list(responses)
+        self.calls = 0
+
+    def decode(self, samples_16k: np.ndarray, sample_rate: int = 16000) -> str:
+        idx = min(self.calls, len(self.responses) - 1)
+        self.calls += 1
+        return self.responses[idx]
+
+
+class _CountingTranslator:
+    def __init__(self, mapping: dict[str, str]) -> None:
+        self.mapping = mapping
+        self.calls = 0
+
+    def translate(self, text: str) -> tuple[str, float, bool]:
+        self.calls += 1
+        return self.mapping.get(text, f"译:{text}"), 12.0, False
+
+
+def _pcm16_48k_tone(freq_hz: float, seconds: float, amp: float = 0.5) -> bytes:
+    t = np.arange(int(48000 * seconds), dtype=np.float32) / 48000.0
+    env = np.sin(np.pi * t / seconds).astype(np.float32)
+    wave = np.sin(2.0 * np.pi * freq_hz * t) * env * amp
+    return np.clip(np.round(wave * 32767.0), -32768, 32767).astype("<i2").tobytes()
+
+
+def _make_glossary() -> NbaGlossary:
+    repo_glossary = Path(__file__).resolve().parents[1] / "data" / "nba_glossary.json"
+    return NbaGlossary(repo_glossary, GlossaryConfig(season_packs=["2003_04"]))
+
+
+def _feed_bytes_via_reader(raw: bytes, proc: DryStemSessionProcessor) -> None:
+    pos = [0]
+
+    def _read_exact(n: int) -> bytes | None:
+        if pos[0] + n > len(raw):
+            return None
+        chunk = raw[pos[0] : pos[0] + n]
+        pos[0] += n
+        return chunk
+
+    feed_binary_stream(_read_exact, proc, threading.Event())
+    assert pos[0] == len(raw)
+
+
+def test_resample_48k_to_16k_leftover_continuity() -> None:
+    full = np.linspace(-0.5, 0.5, 300, dtype=np.float32)
+    ref, rem_ref = resample_mono_to_16k(full, 48000)
+    assert rem_ref.size == 0
+    assert ref.size == 100
+
+    # Split at non-multiple-of-3 boundaries (101, 100, 99)
+    parts = []
+    leftover = np.empty(0, dtype=np.float32)
+    for chunk in (full[:101], full[101:201], full[201:]):
+        out, leftover = resample_mono_to_16k(chunk, 48000, leftover)
+        parts.append(out)
+    assert leftover.size == 0
+    joined = np.concatenate(parts)
+    assert np.allclose(joined, ref, atol=1e-6)
+
+
+def test_binary_stream_short_clip_cache_hit_and_pa_channel(tmp_path: Path) -> None:
+    cache = DryStemCache(tmp_path / "cache.sqlite3")
+    asr = _CountingAsr(["McGrady buries the jumper!", "Three pointer by Tracy McGrady!"])
+    trans = _CountingTranslator(
+        {
+            "McGrady buries the jumper!": "麦迪稳稳命中跳投！",
+            "Three pointer by Tracy McGrady!": "三分命中——特雷西·麦迪！",
+        }
+    )
+    proc = DryStemSessionProcessor(
+        audio_config=AudioConfig(enable_pa_channel=True, enable_dry_stem_cache=True),
+        recognizer=asr,
+        translator=trans,
+        glossary=_make_glossary(),
+        cache=cache,
+    )
+
+    events: list[SubtitleEvent] = []
+    statuses: list[str] = []
+    proc.start(on_subtitle=events.append, on_status=statuses.append)
+
+    comm_pcm = _pcm16_48k_tone(320.0, 0.7, amp=0.6)
+    pa_pcm = _pcm16_48k_tone(480.0, 0.6, amp=0.55)
+
+    # First pass: HELLO + S8 commentary voice + S5 PA voice
+    stream = b"".join(
+        [
+            pack_pipe_packet(MSG_HELLO, 0, 0, 8, 5),
+            pack_pipe_packet(MSG_VOICE_CREATE, CH_COMMENTARY, 0, 101, 48000),
+            pack_pipe_packet(MSG_VOICE_START, CH_COMMENTARY, 0, 101, 48000),
+            pack_pipe_packet(MSG_AUDIO_CHUNK, CH_COMMENTARY, FLAG_EOS, 101, 48000, comm_pcm),
+            pack_pipe_packet(MSG_VOICE_END, CH_COMMENTARY, 0, 101, 48000),
+            pack_pipe_packet(MSG_VOICE_CREATE, CH_PA_DJ, 0, 102, 48000),
+            pack_pipe_packet(MSG_AUDIO_CHUNK, CH_PA_DJ, FLAG_EOS, 102, 48000, pa_pcm),
+        ]
+    )
+    _feed_bytes_via_reader(stream, proc)
+
+    deadline = time.monotonic() + 3.0
+    while len(events) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    assert any("解说 S8" in s and "DJ S5" in s for s in statuses)
+    assert len(events) == 2
+    by_ch = {ev.channel: ev for ev in events}
+    assert by_ch[SubtitleChannel.COMMENTARY].translation == "麦迪稳稳命中跳投！"
+    assert by_ch[SubtitleChannel.COMMENTARY].provider == ProviderKind.XAUDIO2_DRY
+    assert by_ch[SubtitleChannel.PA_DJ].translation == "三分命中——特雷西·麦迪！"
+    assert by_ch[SubtitleChannel.PA_DJ].provider == ProviderKind.XAUDIO2_DRY
+    assert asr.calls == 2
+    assert trans.calls == 2
+    assert cache.count() == 2
+
+    # Second pass: replay same S8 clip -> MUST hit SQLite cache with 0 new ASR/LLM calls!
+    replay_stream = pack_pipe_packet(MSG_AUDIO_CHUNK, CH_COMMENTARY, FLAG_EOS, 201, 48000, comm_pcm)
+    _feed_bytes_via_reader(replay_stream, proc)
+
+    deadline = time.monotonic() + 3.0
+    while len(events) < 3 and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    assert len(events) == 3
+    cached_ev = events[2]
+    assert cached_ev.channel == SubtitleChannel.COMMENTARY
+    assert cached_ev.provider == ProviderKind.FINGERPRINT
+    assert cached_ev.metrics.cache_hit is True
+    assert cached_ev.translation == "麦迪稳稳命中跳投！"
+    assert asr.calls == 2
+    assert trans.calls == 2
+
+    # Disable PA channel dynamically -> S5 packets should be ignored
+    proc.audio_config.enable_pa_channel = False
+    ignored_pa = pack_pipe_packet(MSG_AUDIO_CHUNK, CH_PA_DJ, FLAG_EOS, 202, 48000, pa_pcm)
+    _feed_bytes_via_reader(ignored_pa, proc)
+    time.sleep(0.15)
+    assert len(events) == 3
+
+    proc.stop(drain=True)
+    cache.close()
+
+
+def test_prebuffered_clip_flushes_on_idle_without_eos(tmp_path: Path) -> None:
+    """Simulates NBA 2K27 submitting a complete 1.2s clip in 30ms without EOS."""
+    asr = _CountingAsr(["Yao Ming with the turnaround hook!"])
+    trans = _CountingTranslator({"Yao Ming with the turnaround hook!": "姚明转身勾手命中！"})
+    proc = DryStemSessionProcessor(
+        audio_config=AudioConfig(enable_pa_channel=True, enable_dry_stem_cache=False),
+        recognizer=asr,
+        translator=trans,
+        glossary=_make_glossary(),
+        cache=None,
+    )
+    events: list[SubtitleEvent] = []
+    proc.start(on_subtitle=events.append)
+
+    pcm = _pcm16_48k_tone(290.0, 1.2, amp=0.5)
+    t0 = 100.0
+    proc.handle_packet(MSG_VOICE_CREATE, CH_COMMENTARY, 0, 301, 48000, b"", now=t0)
+    proc.handle_packet(MSG_AUDIO_CHUNK, CH_COMMENTARY, 0, 301, 48000, pcm, now=t0 + 0.02)
+
+    # Trigger idle check at t0 + 0.25s (> 0.14s IDLE_FLUSH_SECONDS)
+    proc.poll_timeouts(now=t0 + 0.25)
+
+    deadline = time.monotonic() + 2.0
+    while len(events) < 1 and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    assert len(events) == 1
+    assert events[0].translation == "姚明转身勾手命中！"
+    proc.stop(drain=True)
+
+
+def test_long_dry_monologue_splits_at_quiet_trough() -> None:
+    """Long stories (>3.0s) must stream-emit first segment before the voice ends."""
+    asr = _CountingAsr(["First half of the story.", "Second half of the story."])
+    trans = _CountingTranslator(
+        {
+            "First half of the story.": "上半段故事解说。",
+            "Second half of the story.": "下半段故事解说。",
+        }
+    )
+    proc = DryStemSessionProcessor(
+        audio_config=AudioConfig(enable_pa_channel=True, enable_dry_stem_cache=False),
+        recognizer=asr,
+        translator=trans,
+        glossary=_make_glossary(),
+        cache=None,
+    )
+    events: list[SubtitleEvent] = []
+    proc.start(on_subtitle=events.append)
+
+    # Sustained speech (2.4s) + quiet word gap (0.25s) + sustained speech (0.85s) = 3.5s
+    t1 = np.arange(int(48000 * 2.4), dtype=np.float32) / 48000.0
+    part1 = np.clip(np.round(np.sin(2.0 * np.pi * 300.0 * t1) * 0.5 * 32767.0), -32768, 32767).astype("<i2").tobytes()
+    pause = np.zeros(int(48000 * 0.25), dtype="<i2").tobytes()
+    t2 = np.arange(int(48000 * 0.85), dtype=np.float32) / 48000.0
+    part2 = np.clip(np.round(np.sin(2.0 * np.pi * 340.0 * t2) * 0.5 * 32767.0), -32768, 32767).astype("<i2").tobytes()
+
+    # Keep synthetic timestamps ahead of real monotonic time so background ticker does not prematurely flush
+    t0 = time.monotonic() + 60.0
+    proc.handle_packet(MSG_VOICE_CREATE, CH_COMMENTARY, 0, 401, 48000, b"", now=t0)
+    proc.handle_packet(MSG_AUDIO_CHUNK, CH_COMMENTARY, 0, 401, 48000, part1 + pause + part2, now=t0 + 0.05)
+
+    # First slice should emit immediately without waiting for EOS or VOICE_END
+    deadline = time.monotonic() + 2.0
+    while len(events) < 1 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert len(events) == 1
+    assert events[0].translation == "上半段故事解说。"
+    assert 2200.0 <= events[0].metrics.buf_ms <= 2800.0
+
+    # Sending VOICE_END flushes the remaining second half cleanly
+    proc.handle_packet(MSG_VOICE_END, CH_COMMENTARY, 0, 401, 48000, b"", now=t0 + 1.0)
+    deadline = time.monotonic() + 2.0
+    while len(events) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert len(events) == 2
+    assert events[1].translation == "下半段故事解说。"
+    proc.stop(drain=True)
+
+
+def test_hybrid_arbiter_dual_channel_and_xaudio2_priority() -> None:
+    arb = HybridArbiter(hold_seconds=2.5)
+    t = 10.0
+
+    # PA/DJ fingerprint hit must NOT suppress COMMENTARY XAudio2 or LIVE_ASR
+    pa_fp = SubtitleEvent(
+        utterance_id=1,
+        original="Defense!",
+        translation="防守！",
+        provider=ProviderKind.FINGERPRINT,
+        channel=SubtitleChannel.PA_DJ,
+        created_at=t,
+    )
+    comm_x2 = SubtitleEvent(
+        utterance_id=2,
+        original="Kobe drives baseline.",
+        translation="科比沿底线突破。",
+        provider=ProviderKind.XAUDIO2_DRY,
+        channel=SubtitleChannel.COMMENTARY,
+        created_at=t + 0.1,
+    )
+    comm_wasapi = SubtitleEvent(
+        utterance_id=3,
+        original="Kobe drives baseline.",
+        translation="科比突破底线。",
+        provider=ProviderKind.LIVE_ASR,
+        channel=SubtitleChannel.COMMENTARY,
+        created_at=t + 0.2,
+    )
+
+    assert arb.accept(pa_fp) is True
+    assert arb.accept(comm_x2) is True
+    # XAUDIO2_DRY suppresses duplicate WASAPI LIVE_ASR within hold window
+    assert arb.accept(comm_wasapi) is False
+
+
+def test_web_overlay_routes_pa_channel_and_respects_toggle() -> None:
+    import json
+    import queue
+
+    cfg = HudConfig(show_pa_hud=True)
+    srv = WebOverlayServer(cfg)
+    q: queue.Queue[str] = queue.Queue(maxsize=8)
+    srv._clients.add(q)
+
+    srv.publish(
+        SubtitleEvent(
+            utterance_id=10,
+            original="Three pointer!",
+            translation="三分命中！",
+            provider=ProviderKind.XAUDIO2_DRY,
+            channel=SubtitleChannel.PA_DJ,
+            metrics=LatencyMetrics(total_ms=180),
+        )
+    )
+    payload = json.loads(q.get_nowait())
+    assert payload["channel"] == "pa"
+    assert payload["provider"] == "xaudio2_dry"
+    assert payload["primary"] == "三分命中！"
+
+    cfg.show_pa_hud = False
+    srv.publish(
+        SubtitleEvent(
+            utterance_id=11,
+            original="Foul on number 8!",
+            translation="8号球员犯规！",
+            provider=ProviderKind.XAUDIO2_DRY,
+            channel=SubtitleChannel.PA_DJ,
+        )
+    )
+    assert q.empty()

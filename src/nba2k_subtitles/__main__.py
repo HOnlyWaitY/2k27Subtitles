@@ -16,7 +16,7 @@ from .audio.capture import WavFileAudioSource, list_audio_devices
 from .config import AppConfig, project_root
 from .pipeline import SubtitlePipeline
 from .providers.asr_provider import LiveAsrSubtitleProvider
-from .types import SubtitleEvent
+from .types import ProviderKind, SubtitleChannel, SubtitleEvent
 from .ui.web_overlay import WebOverlayServer
 
 
@@ -87,11 +87,14 @@ def _cmd_devices(_cfg: AppConfig, _args: argparse.Namespace) -> int:
 
 
 def _cmd_doctor(cfg: AppConfig, _args: argparse.Namespace) -> int:
+    bridge_dll = project_root() / "tools" / "xaudio2_bridge" / "xaudio2_9redist.dll"
     print(f"NBA 2K27 Subtitles v{__version__}")
     print(f"Python:      {sys.version.split()[0]} ({sys.platform})")
     print(f"Models dir:  {cfg.resolved_data_dir()}")
     print(f"Glossary:    {cfg.resolved_glossary_path()} (exists={cfg.resolved_glossary_path().exists()})")
-    print(f"Display:     {cfg.hud.display_mode} (默认纯中文)")
+    print(f"Audio mode:  {cfg.audio.source_mode} (PA/DJ={cfg.audio.enable_pa_channel}, dry_cache={cfg.audio.enable_dry_stem_cache})")
+    print(f"XAudio2 DLL: {bridge_dll} (exists={bridge_dll.exists()})")
+    print(f"Display:     {cfg.hud.display_mode} (PA HUD={cfg.hud.show_pa_hud})")
     print(f"LLM preset:  {cfg.translation.model_preset} / runtime={cfg.translation.runtime_backend}")
     for mod in ("numpy", "scipy", "httpx", "sherpa_onnx", "PySide6", "pyaudiowpatch", "psutil"):
         try:
@@ -117,8 +120,14 @@ def _print_event(ev: SubtitleEvent) -> None:
     if ev.is_draft:
         return
     m = ev.metrics
-    tag = "CACHE" if m.cache_hit else f"VAD {m.vad_wait_ms:.0f}ms + ASR {m.asr_ms:.0f}ms + LLM {m.translate_ms:.0f}ms"
-    print(f"[#{ev.utterance_id} | 总计 {m.total_ms:.0f}ms | {tag}]")
+    ch = "[现场DJ] " if ev.channel == SubtitleChannel.PA_DJ else ""
+    if ev.provider == ProviderKind.FINGERPRINT or m.cache_hit:
+        tag = "CACHE秒出"
+    elif ev.provider == ProviderKind.XAUDIO2_DRY:
+        tag = f"干声 ASR {m.asr_ms:.0f}ms + LLM {m.translate_ms:.0f}ms"
+    else:
+        tag = f"VAD {m.vad_wait_ms:.0f}ms + ASR {m.asr_ms:.0f}ms + LLM {m.translate_ms:.0f}ms"
+    print(f"{ch}[#{ev.utterance_id} | 总计 {m.total_ms:.0f}ms | {tag}]")
     print(f"  中: {ev.translation}")
     print(f"  英: {ev.original}")
 

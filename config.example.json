@@ -1,6 +1,10 @@
 {
   "prefer_china_mirrors": true,
   "audio": {
+    "source_mode": "auto",
+    "enable_pa_channel": true,
+    "xaudio2_pipe_name": "\\\\.\\pipe\\nba2k27_commentary_pcm",
+    "enable_dry_stem_cache": true,
     "target_process": "NBA2K27.exe",
     "device": "",
     "prefer_process_loopback": true,
@@ -10,14 +14,16 @@
   },
   "asr": {
     "model_id": "parakeet-tdt-0.6b-v2-int8",
-    "num_threads": 4,
+    "num_threads": 6,
     "vad_threshold": 0.48,
-    "min_silence_ms": 260,
+    "min_silence_ms": 340,
     "min_speech_ms": 220,
-    "max_utterance_ms": 3600,
-    "split_overlap_ms": 192,
+    "max_utterance_ms": 4800,
+    "split_overlap_ms": 320,
     "noise_gate_db": -58.0,
-    "enable_draft_preview": false
+    "enable_draft_preview": false,
+    "use_hotwords": true,
+    "hotwords_score": 1.6
   },
   "translation": {
     "backend": "local_llama",
@@ -33,6 +39,7 @@
   "glossary": {
     "mycareer_name_en": "MP",
     "mycareer_name_zh": "MP",
+    "season_packs": ["2003_04"],
     "active_teams": [],
     "custom_terms": {}
   },
@@ -47,6 +54,11 @@
     "max_width": 960,
     "show_latency_badge": true,
     "click_through": true,
+    "show_pa_hud": true,
+    "pa_accent_color": "#38BDF8",
+    "pa_anchor_x": 0.5,
+    "pa_anchor_y": 0.14,
+    "pa_font_size": 22,
     "enable_web_overlay": true,
     "web_overlay_port": 8765
   }

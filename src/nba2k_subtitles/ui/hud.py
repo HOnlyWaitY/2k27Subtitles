@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import traceback
@@ -22,7 +23,14 @@ from ..assets import AssetManager
 from ..audio.capture import list_audio_devices
 from ..config import AppConfig, project_root
 from ..pipeline import SubtitlePipeline
-from ..types import DisplayMode, LatencyMetrics, ProviderKind, SubtitleEvent
+from ..providers.asr_provider import LiveAsrSubtitleProvider
+from ..types import (
+    DisplayMode,
+    LatencyMetrics,
+    ProviderKind,
+    SubtitleChannel,
+    SubtitleEvent,
+)
 from .web_overlay import WebOverlayServer
 
 
@@ -65,7 +73,7 @@ def _apply_win32_click_through(hwnd: int, click_through: bool) -> None:
 
 
 def run_hud_app(config: AppConfig, config_path: Path) -> int:
-    """Launch the PySide6 floating HUD, system tray, and live subtitle pipeline."""
+    """Launch the PySide6 dual-lane floating HUD, system tray, and live subtitle pipeline."""
     from PySide6.QtCore import (
         QEasingCurve,
         QObject,
@@ -124,16 +132,19 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
         return QIcon(pm)
 
     class SubtitleHudWindow(QWidget):
-        """Frameless single-line translucent subtitle bar styled after Veyra GameSub."""
+        """Frameless single-line translucent subtitle bar (supports Commentary & PA/DJ lanes)."""
 
-        def __init__(self, cfg: AppConfig) -> None:
+        def __init__(self, cfg: AppConfig, channel: SubtitleChannel = SubtitleChannel.COMMENTARY) -> None:
             super().__init__(None)
             self.cfg = cfg
+            self.channel = channel
+            self._is_pa = channel == SubtitleChannel.PA_DJ
             self._drag_origin: QPoint | None = None
             self._unlocked = not cfg.hud.click_through
             self._has_content = False
 
-            self.setWindowTitle("NBA 2K27 实时解说字幕")
+            title = "NBA 2K27 现场 DJ / PA 字幕" if self._is_pa else "NBA 2K27 实时解说字幕"
+            self.setWindowTitle(title)
             self.setAttribute(Qt.WA_TranslucentBackground, True)
             self.setAttribute(Qt.WA_ShowWithoutActivating, True)
             self.setWindowOpacity(0.0)
@@ -146,12 +157,22 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             self.card = QFrame(self)
             self.card.setObjectName("subtitleCard")
             card_layout = QHBoxLayout(self.card)
-            card_layout.setContentsMargins(14, 9, 16, 9)
-            card_layout.setSpacing(12)
+            card_layout.setContentsMargins(14, 8 if self._is_pa else 9, 16, 8 if self._is_pa else 9)
+            card_layout.setSpacing(10 if self._is_pa else 12)
 
             self.accent_bar = QFrame(self.card)
             self.accent_bar.setFixedWidth(4)
             card_layout.addWidget(self.accent_bar)
+
+            # Distinct pill badge for the Arena PA / DJ lane so it never blends with broadcast commentary.
+            self.channel_tag = QLabel("现场DJ" if self._is_pa else "", self.card)
+            self.channel_tag.setWordWrap(False)
+            self.channel_tag.setAlignment(Qt.AlignCenter)
+            self.channel_tag.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+            if self._is_pa:
+                card_layout.addWidget(self.channel_tag, 0, Qt.AlignVCenter)
+            else:
+                self.channel_tag.hide()
 
             text_col = QVBoxLayout()
             text_col.setContentsMargins(0, 0, 0, 0)
@@ -199,6 +220,17 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             self.apply_style()
             self.reposition_from_config()
 
+        def _lane_accent_color(self) -> str:
+            return self.cfg.hud.pa_accent_color if self._is_pa else self.cfg.hud.accent_color
+
+        def _lane_font_size(self) -> int:
+            return int(self.cfg.hud.pa_font_size if self._is_pa else self.cfg.hud.font_size)
+
+        def _lane_anchor(self) -> tuple[float, float]:
+            if self._is_pa:
+                return float(self.cfg.hud.pa_anchor_x), float(self.cfg.hud.pa_anchor_y)
+            return float(self.cfg.hud.anchor_x), float(self.cfg.hud.anchor_y)
+
         def _apply_window_flags(self) -> None:
             flags = Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
             if not self._unlocked:
@@ -207,20 +239,28 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
 
         def set_unlocked(self, unlocked: bool) -> None:
             self._unlocked = unlocked
-            self.cfg.hud.click_through = not unlocked
+            if not self._is_pa:
+                self.cfg.hud.click_through = not unlocked
             self._apply_window_flags()
             self.show()
             _apply_win32_click_through(int(self.winId()), not unlocked)
             if unlocked:
-                self.show_text("拖动此字幕条到合适位置，再从托盘取消勾选「解锁拖动定位」", "", "拖动模式", 12.0)
+                if self._is_pa:
+                    self.show_text("拖动此【现场DJ】字幕条到合适位置（默认顶部）", "", "拖动模式", 14.0)
+                else:
+                    self.show_text("拖动此【解说】字幕条到合适位置，再从托盘取消勾选「解锁拖动定位」", "", "拖动模式", 14.0)
             else:
                 self.save_anchor_position()
-                self.show_text("字幕位置已锁定（点击穿透已开启）", "", "已锁定", 2.2)
+                if self._is_pa:
+                    self.show_text("现场 DJ 字幕位置已锁定", "", "已锁定", 2.0)
+                else:
+                    self.show_text("字幕位置已锁定（点击穿透已开启）", "", "已锁定", 2.2)
 
         def _max_text_width(self) -> int:
             screen = QApplication.primaryScreen()
             screen_cap = int(screen.availableGeometry().width() * 0.86) if screen else 1360
-            return max(480, min(int(self.cfg.hud.max_width), screen_cap) - 96)
+            reserve = 170 if self._is_pa else 96
+            return max(440, min(int(self.cfg.hud.max_width), screen_cap) - reserve)
 
         def _apply_label_font_and_text(
             self,
@@ -263,16 +303,35 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             alpha = max(0.0, min(1.0, float(hud.background_opacity)))
             bg_a = int(round(alpha * 255))
             border_a = int(round(min(1.0, alpha + 0.12) * 55))
-            self.card.setStyleSheet(
-                f"QFrame#subtitleCard {{"
-                f"  background-color: rgba(15, 17, 23, {bg_a});"
-                f"  border: 1px solid rgba(255, 255, 255, {border_a});"
-                f"  border-radius: 12px;"
-                f"}}"
-            )
-            self.accent_bar.setStyleSheet(
-                f"background-color: {hud.accent_color}; border-radius: 2px;"
-            )
+            accent = self._lane_accent_color()
+            font_px = self._lane_font_size()
+            if self._is_pa:
+                self.card.setStyleSheet(
+                    f"QFrame#subtitleCard {{"
+                    f"  background-color: rgba(12, 22, 34, {bg_a});"
+                    f"  border: 1px solid rgba(56, 189, 248, {max(55, border_a)});"
+                    f"  border-radius: 11px;"
+                    f"}}"
+                )
+                self.channel_tag.setStyleSheet(
+                    "color: #BAE6FD;"
+                    "background-color: rgba(56, 189, 248, 48);"
+                    "border: 1px solid rgba(56, 189, 248, 120);"
+                    "border-radius: 6px;"
+                    "padding: 2px 7px;"
+                    f"font-family: '{hud.font_family}', 'Microsoft YaHei', sans-serif;"
+                    "font-size: 12px;"
+                    "font-weight: 600;"
+                )
+            else:
+                self.card.setStyleSheet(
+                    f"QFrame#subtitleCard {{"
+                    f"  background-color: rgba(15, 17, 23, {bg_a});"
+                    f"  border: 1px solid rgba(255, 255, 255, {border_a});"
+                    f"  border-radius: 12px;"
+                    f"}}"
+                )
+            self.accent_bar.setStyleSheet(f"background-color: {accent}; border-radius: 2px;")
             self.meta_label.setStyleSheet(
                 "color: rgba(212, 212, 216, 175);"
                 "font-family: 'Consolas', 'Microsoft YaHei UI', monospace;"
@@ -281,10 +340,10 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             )
             if self.primary_label.text():
                 self._apply_label_font_and_text(
-                    self.primary_label, self.primary_label.text(), hud.text_color, hud.font_size, bold=True
+                    self.primary_label, self.primary_label.text(), hud.text_color, font_px, bold=True
                 )
             if self.secondary_label.text():
-                sec_size = max(13, int(round(hud.font_size * 0.65)))
+                sec_size = max(13, int(round(font_px * 0.65)))
                 self._apply_label_font_and_text(
                     self.secondary_label, self.secondary_label.text(), hud.secondary_color, sec_size, bold=False
                 )
@@ -299,9 +358,10 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             self.adjustSize()
             hint = self.sizeHint()
             w = max(hint.width(), 160)
-            h = max(hint.height(), 48)
-            cx = geom.x() + int(geom.width() * self.cfg.hud.anchor_x)
-            cy = geom.y() + int(geom.height() * self.cfg.hud.anchor_y)
+            h = max(hint.height(), 44)
+            ax, ay = self._lane_anchor()
+            cx = geom.x() + int(geom.width() * ax)
+            cy = geom.y() + int(geom.height() * ay)
             x = max(geom.x() + 16, min(geom.right() - w - 16, cx - w // 2))
             y = max(geom.y() + 16, min(geom.bottom() - h - 16, cy - h // 2))
             self.move(x, y)
@@ -312,8 +372,14 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
                 return
             geom = screen.availableGeometry()
             center = self.geometry().center()
-            self.cfg.hud.anchor_x = round((center.x() - geom.x()) / max(1, geom.width()), 4)
-            self.cfg.hud.anchor_y = round((center.y() - geom.y()) / max(1, geom.height()), 4)
+            ax = round((center.x() - geom.x()) / max(1, geom.width()), 4)
+            ay = round((center.y() - geom.y()) / max(1, geom.height()), 4)
+            if self._is_pa:
+                self.cfg.hud.pa_anchor_x = ax
+                self.cfg.hud.pa_anchor_y = ay
+            else:
+                self.cfg.hud.anchor_x = ax
+                self.cfg.hud.anchor_y = ay
             self.cfg.save(config_path)
 
         def show_event(self, event: SubtitleEvent) -> None:
@@ -322,11 +388,19 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
                 return
             if not event.is_draft:
                 m = event.metrics
+                level = "PA" if self._is_pa else "SUB"
+                src_tag = ""
+                if event.provider == ProviderKind.FINGERPRINT:
+                    src_tag = "[CACHE] "
+                elif event.provider == ProviderKind.XAUDIO2_DRY:
+                    src_tag = "[XAUDIO2] "
+                elif m.cache_hit:
+                    src_tag = "[CACHE] "
                 _append_log(
-                    "SUB",
+                    level,
                     f"#{event.utterance_id} BUF={m.buf_ms:.0f}ms VAD={m.vad_wait_ms:.0f}ms ASR={m.asr_ms:.0f}ms "
                     f"LLM={m.translate_ms:.0f}ms 总计={m.total_ms:.0f}ms "
-                    f"{'[CACHE] ' if m.cache_hit else ''}| 中: {event.translation} | 英: {event.original}",
+                    f"{src_tag}| 中: {event.translation} | 英: {event.original}",
                 )
             if mode == DisplayMode.ENGLISH_ONLY.value:
                 primary, secondary = event.original, ""
@@ -340,21 +414,22 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
 
             badge = ""
             if self.cfg.hud.show_latency_badge:
-                if event.provider == ProviderKind.FINGERPRINT:
-                    badge = "指纹精翻"
-                elif event.metrics.cache_hit:
+                if event.provider == ProviderKind.FINGERPRINT or event.metrics.cache_hit:
                     badge = "⚡秒出"
+                elif event.provider == ProviderKind.XAUDIO2_DRY:
+                    badge = f"干声 {event.metrics.total_ms / 1000.0:.1f}s" if event.metrics.total_ms > 0 else "干声"
                 elif event.metrics.total_ms > 0:
                     badge = f"{event.metrics.total_ms / 1000.0:.1f}s"
             self.show_text(primary, secondary, badge, event.display_seconds)
 
         def show_text(self, primary: str, secondary: str, badge: str, duration_s: float) -> None:
             hud = self.cfg.hud
+            font_px = self._lane_font_size()
             self._apply_label_font_and_text(
-                self.primary_label, primary, hud.text_color, hud.font_size, bold=True
+                self.primary_label, primary, hud.text_color, font_px, bold=True
             )
             if secondary and secondary.strip():
-                sec_size = max(13, int(round(hud.font_size * 0.65)))
+                sec_size = max(13, int(round(font_px * 0.65)))
                 self._apply_label_font_and_text(
                     self.secondary_label, secondary, hud.secondary_color, sec_size, bold=False
                 )
@@ -408,16 +483,25 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
                 event.accept()
 
     class SettingsDialog(QDialog):
-        """Compact settings dialog for display mode, model folder, MyCareer name, and audio."""
+        """Compact settings dialog for display mode, Phase 2 XAudio2 dry stem, PA/DJ HUD, and models."""
 
-        def __init__(self, cfg: AppConfig, hud_win: SubtitleHudWindow, pipeline: SubtitlePipeline) -> None:
+        def __init__(
+            self,
+            cfg: AppConfig,
+            hud_win: SubtitleHudWindow,
+            pa_hud_win: SubtitleHudWindow,
+            pipeline: SubtitlePipeline,
+        ) -> None:
             super().__init__()
             self.cfg = cfg
             self.hud_win = hud_win
+            self.pa_hud_win = pa_hud_win
             self.pipeline = pipeline
             self.dir_changed = False
+            self._orig_source_mode = cfg.audio.source_mode
+            self._orig_dry_cache = cfg.audio.enable_dry_stem_cache
             self.setWindowTitle("NBA 2K27 实时字幕设置")
-            self.setMinimumWidth(500)
+            self.setMinimumWidth(540)
 
             layout = QVBoxLayout(self)
             form = QFormLayout()
@@ -434,7 +518,16 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             self.font_spin = QSpinBox()
             self.font_spin.setRange(16, 56)
             self.font_spin.setValue(cfg.hud.font_size)
-            form.addRow("字体大小 (px):", self.font_spin)
+            form.addRow("解说字体大小 (px):", self.font_spin)
+
+            self.pa_check = QCheckBox("显示现场 DJ / PA 独立字幕条（S5 声道，默认顶部青蓝条）")
+            self.pa_check.setChecked(cfg.hud.show_pa_hud and cfg.audio.enable_pa_channel)
+            form.addRow("现场 DJ 字幕:", self.pa_check)
+
+            self.pa_font_spin = QSpinBox()
+            self.pa_font_spin.setRange(14, 42)
+            self.pa_font_spin.setValue(cfg.hud.pa_font_size)
+            form.addRow("DJ 字体大小 (px):", self.pa_font_spin)
 
             self.opacity_spin = QDoubleSpinBox()
             self.opacity_spin.setRange(0.0, 0.95)
@@ -442,9 +535,27 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             self.opacity_spin.setValue(cfg.hud.background_opacity)
             form.addRow("底板透明度:", self.opacity_spin)
 
-            self.latency_check = QCheckBox("角落显示延迟耗时 (如 0.6s)")
+            self.latency_check = QCheckBox("角落显示来源与耗时角标 (如 干声 0.3s / ⚡秒出)")
             self.latency_check.setChecked(cfg.hud.show_latency_badge)
             form.addRow("", self.latency_check)
+
+            self.source_mode_combo = QComboBox()
+            self.source_mode_combo.addItem("自动（优先 XAudio2 纯净干声，未连接自动回落 WASAPI）", "auto")
+            self.source_mode_combo.addItem("仅 XAudio2 纯净干声（需安装桥接 DLL）", "xaudio2")
+            self.source_mode_combo.addItem("仅 WASAPI 系统回环（Phase 1 兼容模式）", "wasapi")
+            sm_idx = self.source_mode_combo.findData(cfg.audio.source_mode)
+            if sm_idx >= 0:
+                self.source_mode_combo.setCurrentIndex(sm_idx)
+            form.addRow("音频采集模式:", self.source_mode_combo)
+
+            cache_n = 0
+            if isinstance(pipeline.primary_provider, LiveAsrSubtitleProvider):
+                cache_n = pipeline.primary_provider.dry_stem_cache_count()
+            self.dry_cache_check = QCheckBox(
+                f"启用本地干声 SQLite 缓存（当前已缓存 {cache_n} 条，重复语音 <1ms 秒出）"
+            )
+            self.dry_cache_check.setChecked(cfg.audio.enable_dry_stem_cache)
+            form.addRow("干声秒出缓存:", self.dry_cache_check)
 
             dir_row = QHBoxLayout()
             self.data_dir_edit = QLineEdit(str(cfg.resolved_data_dir()))
@@ -452,7 +563,7 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             browse_btn.clicked.connect(self._browse_dir)
             dir_row.addWidget(self.data_dir_edit, stretch=1)
             dir_row.addWidget(browse_btn)
-            form.addRow("模型存放目录:", dir_row)
+            form.addRow("模型与缓存目录:", dir_row)
 
             from ..glossary import list_available_season_packs
 
@@ -479,7 +590,7 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             dev_idx = self.device_combo.findData(cfg.audio.device)
             if dev_idx >= 0:
                 self.device_combo.setCurrentIndex(dev_idx)
-            form.addRow("音频监听设备:", self.device_combo)
+            form.addRow("WASAPI 回环设备:", self.device_combo)
 
             self.model_combo = QComboBox()
             self.model_combo.addItem("Qwen2.5-7B Q4（旗舰准确度，推荐 5070 Ti，约 4.4GB）", "qwen2.5-7b-q4")
@@ -492,7 +603,7 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
 
             layout.addLayout(form)
 
-            test_btn = QPushButton("发送一条测试字幕预览效果")
+            test_btn = QPushButton("同时预览【解说字幕】与【现场 DJ 字幕】效果")
             test_btn.clicked.connect(self._send_preview)
             layout.addWidget(test_btn)
 
@@ -513,18 +624,34 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
         def _send_preview(self) -> None:
             self.cfg.hud.display_mode = str(self.mode_combo.currentData())
             self.cfg.hud.font_size = int(self.font_spin.value())
+            self.cfg.hud.pa_font_size = int(self.pa_font_spin.value())
             self.cfg.hud.background_opacity = float(self.opacity_spin.value())
             self.cfg.hud.show_latency_badge = self.latency_check.isChecked()
             self.hud_win.apply_style()
+            self.pa_hud_win.apply_style()
             self.hud_win.show_event(
                 SubtitleEvent(
                     utterance_id=0,
                     original="McGrady steps back from way downtown — BANG!",
                     translation="麦迪弧顶后撤步超远三分——一箭穿心！",
+                    provider=ProviderKind.XAUDIO2_DRY,
+                    channel=SubtitleChannel.COMMENTARY,
                     display_seconds=5.0,
-                    metrics=LatencyMetrics(buf_ms=1800, vad_wait_ms=220, asr_ms=130, translate_ms=95, total_ms=445),
+                    metrics=LatencyMetrics(buf_ms=1800, vad_wait_ms=0, asr_ms=115, translate_ms=95, total_ms=210),
                 )
             )
+            if self.pa_check.isChecked():
+                self.pa_hud_win.show_event(
+                    SubtitleEvent(
+                        utterance_id=0,
+                        original="Three-pointer by Tracy McGrady!",
+                        translation="三分命中——特雷西·麦迪！",
+                        provider=ProviderKind.FINGERPRINT,
+                        channel=SubtitleChannel.PA_DJ,
+                        display_seconds=5.0,
+                        metrics=LatencyMetrics(buf_ms=1500, total_ms=1, cache_hit=True),
+                    )
+                )
 
         def _apply_and_accept(self) -> None:
             new_dir = self.data_dir_edit.text().strip()
@@ -533,8 +660,13 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
                 self.dir_changed = True
             self.cfg.hud.display_mode = str(self.mode_combo.currentData())
             self.cfg.hud.font_size = int(self.font_spin.value())
+            self.cfg.hud.pa_font_size = int(self.pa_font_spin.value())
+            self.cfg.hud.show_pa_hud = self.pa_check.isChecked()
+            self.cfg.audio.enable_pa_channel = self.pa_check.isChecked()
             self.cfg.hud.background_opacity = float(self.opacity_spin.value())
             self.cfg.hud.show_latency_badge = self.latency_check.isChecked()
+            self.cfg.audio.source_mode = str(self.source_mode_combo.currentData())
+            self.cfg.audio.enable_dry_stem_cache = self.dry_cache_check.isChecked()
             self.cfg.audio.device = str(self.device_combo.currentData())
             self.cfg.translation.model_preset = str(self.model_combo.currentData())
             chosen_season = str(self.season_combo.currentData())
@@ -542,6 +674,9 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             self.pipeline.glossary.set_mycareer_name(self.mc_en_edit.text(), self.mc_zh_edit.text())
             self.cfg.save(config_path)
             self.hud_win.apply_style()
+            self.pa_hud_win.apply_style()
+            if not self.cfg.hud.show_pa_hud:
+                self.pa_hud_win.hide()
             if self.dir_changed:
                 QMessageBox.information(
                     self,
@@ -549,13 +684,23 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
                     f"模型目录已保存到：\n{self.cfg.resolved_data_dir()}\n\n"
                     "重新启动程序（或点击托盘「检查并修复离线模型」）即可生效。",
                 )
+            elif (
+                self.cfg.audio.source_mode != self._orig_source_mode
+                or self.cfg.audio.enable_dry_stem_cache != self._orig_dry_cache
+            ):
+                QMessageBox.information(
+                    self,
+                    "音频源设置已保存",
+                    "音频采集模式或缓存开关已保存，重启字幕程序后生效。",
+                )
             self.accept()
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
 
     bridge = Bridge()
-    hud = SubtitleHudWindow(config)
+    hud = SubtitleHudWindow(config, channel=SubtitleChannel.COMMENTARY)
+    pa_hud = SubtitleHudWindow(config, channel=SubtitleChannel.PA_DJ)
     pipeline = SubtitlePipeline(config)
     web_overlay: WebOverlayServer | None = None
     last_error = [""]
@@ -568,11 +713,18 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
         except OSError:
             web_overlay = None
 
-    bridge.subtitle_received.connect(hud.show_event)
+    def _dispatch_subtitle(event: SubtitleEvent) -> None:
+        if event.channel == SubtitleChannel.PA_DJ:
+            if config.hud.show_pa_hud:
+                pa_hud.show_event(event)
+        else:
+            hud.show_event(event)
+
+    bridge.subtitle_received.connect(_dispatch_subtitle)
     pipeline.add_subtitle_sink(lambda ev: bridge.subtitle_received.emit(ev))
 
     tray = QSystemTrayIcon(_make_tray_icon(), app)
-    tray.setToolTip("NBA 2K27 实时解说中文字幕")
+    tray.setToolTip("NBA 2K27 实时解说与现场DJ中文字幕")
 
     menu = QMenu()
     status_action = QAction("状态：初始化中...", menu)
@@ -580,13 +732,36 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
     menu.addAction(status_action)
     menu.addSeparator()
 
-    toggle_vis_action = QAction("隐藏 / 显示字幕条", menu)
+    toggle_vis_action = QAction("隐藏 / 显示解说字幕条", menu)
     toggle_vis_action.triggered.connect(lambda: hud.setVisible(not hud.isVisible()))
     menu.addAction(toggle_vis_action)
 
-    drag_action = QAction("解锁拖动定位", menu)
+    pa_vis_action = QAction("显示现场 DJ / PA 独立字幕（S5）", menu)
+    pa_vis_action.setCheckable(True)
+    pa_vis_action.setChecked(config.hud.show_pa_hud)
+
+    def _toggle_pa_hud(checked: bool) -> None:
+        config.hud.show_pa_hud = checked
+        config.audio.enable_pa_channel = checked
+        config.save(config_path)
+        if not checked:
+            pa_hud.hide()
+
+    pa_vis_action.triggered.connect(_toggle_pa_hud)
+    menu.addAction(pa_vis_action)
+
+    drag_action = QAction("解锁拖动定位（解说条 + DJ 条）", menu)
     drag_action.setCheckable(True)
-    drag_action.triggered.connect(lambda checked: hud.set_unlocked(checked))
+
+    def _toggle_drag(checked: bool) -> None:
+        hud.set_unlocked(checked)
+        if checked:
+            if config.hud.show_pa_hud:
+                pa_hud.set_unlocked(True)
+        elif pa_hud._unlocked:
+            pa_hud.set_unlocked(False)
+
+    drag_action.triggered.connect(_toggle_drag)
     menu.addAction(drag_action)
 
     bilingual_action = QAction("切换中英双语显示", menu)
@@ -600,19 +775,63 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
     bilingual_action.triggered.connect(_toggle_bilingual)
     menu.addAction(bilingual_action)
 
+    def _open_settings() -> None:
+        dlg = SettingsDialog(config, hud, pa_hud, pipeline)
+        if dlg.exec():
+            pa_vis_action.setChecked(config.hud.show_pa_hud)
+            bilingual_action.setChecked(config.hud.display_mode == DisplayMode.BILINGUAL.value)
+
     settings_action = QAction("设置与预览...", menu)
-    settings_action.triggered.connect(lambda: SettingsDialog(config, hud, pipeline).exec())
+    settings_action.triggered.connect(_open_settings)
     menu.addAction(settings_action)
+
+    def _launch_bridge_script(script_name: str) -> None:
+        script_path = project_root() / "tools" / "xaudio2_bridge" / script_name
+        if not script_path.exists():
+            QMessageBox.warning(
+                None,
+                "未找到桥接脚本",
+                f"找不到脚本文件：\n{script_path}\n\n请确认已解压完整 v0.2.0 发布包。",
+            )
+            return
+        if sys.platform == "win32":
+            try:
+                subprocess.Popen(
+                    ["cmd", "/c", "start", "", str(script_path)],
+                    cwd=str(script_path.parent),
+                )
+            except Exception as exc:
+                QMessageBox.warning(None, "启动脚本失败", f"无法运行 {script_name}：{exc}")
+        else:
+            QMessageBox.information(None, "仅限 Windows", f"请在 Windows 下双击运行：\n{script_path}")
+
+    bridge_menu = menu.addMenu("XAudio2 纯净干声桥接（离线专享）")
+    install_bridge_action = QAction("一键安装 / 升级干声桥接 DLL...", bridge_menu)
+    install_bridge_action.triggered.connect(lambda: _launch_bridge_script("Install-XAudio2-Bridge.bat"))
+    bridge_menu.addAction(install_bridge_action)
+
+    uninstall_bridge_action = QAction("一键卸载干声桥接（恢复官方原版）...", bridge_menu)
+    uninstall_bridge_action.triggered.connect(lambda: _launch_bridge_script("Uninstall-XAudio2-Bridge.bat"))
+    bridge_menu.addAction(uninstall_bridge_action)
 
     def _show_error_details() -> None:
         msg = last_error[0] or "当前没有启动报错。"
+        x2_state = "未启用"
+        cache_n = 0
+        if isinstance(pipeline.primary_provider, LiveAsrSubtitleProvider):
+            x2_state = "已连接（纯净干声直连中）" if pipeline.primary_provider.xaudio2_connected else "等待连接（WASAPI 自动兜底）"
+            cache_n = pipeline.primary_provider.dry_stem_cache_count()
         QMessageBox.information(
             None,
             "运行状态与日志详情",
-            f"{msg}\n\n模型目录：{config.resolved_data_dir()}\n日志文件：{_log_file_path()}",
+            f"{msg}\n\n"
+            f"XAudio2 干声桥接：{x2_state}\n"
+            f"本地干声缓存条数：{cache_n}\n"
+            f"模型与缓存目录：{config.resolved_data_dir()}\n"
+            f"日志文件：{_log_file_path()}",
         )
 
-    err_action = QAction("查看报错详情 / 日志路径...", menu)
+    err_action = QAction("查看运行状态 / 日志路径...", menu)
     err_action.triggered.connect(_show_error_details)
     menu.addAction(err_action)
 

@@ -17,9 +17,17 @@ from typing import Callable
 class ProviderKind(str, Enum):
     """Origin of a subtitle cue, used for hybrid arbitration and HUD styling."""
 
-    FINGERPRINT = "fingerprint"  # Phase 2: exact pre-translated SQLite lookup
-    LIVE_ASR = "live_asr"        # Phase 1: streaming VAD + ASR + local LLM
-    SYSTEM = "system"            # Status / diagnostic notification
+    FINGERPRINT = "fingerprint"    # Exact cached / pre-translated lookup (0ms)
+    XAUDIO2_DRY = "xaudio2_dry"    # Phase 2: direct zero-noise XAudio2 dry stem
+    LIVE_ASR = "live_asr"          # Phase 1: WASAPI loopback VAD + ASR + local LLM
+    SYSTEM = "system"              # Status / diagnostic notification
+
+
+class SubtitleChannel(str, Enum):
+    """Logical HUD lane for a subtitle cue."""
+
+    COMMENTARY = "commentary"      # Broadcast commentary booth (S8 / WASAPI)
+    PA_DJ = "pa"                   # Arena PA announcer / DJ (S5)
 
 
 class DisplayMode(str, Enum):
@@ -50,6 +58,7 @@ class SubtitleEvent:
     original: str
     translation: str
     provider: ProviderKind = ProviderKind.LIVE_ASR
+    channel: SubtitleChannel = SubtitleChannel.COMMENTARY
     speaker: str = ""
     is_draft: bool = False
     created_at: float = field(default_factory=time.monotonic)
@@ -90,7 +99,7 @@ StatusCallback = Callable[[str], None]
 
 
 class SubtitleProvider(ABC):
-    """Abstract provider shared by Phase 1 Live ASR and Phase 2 Fingerprint engine."""
+    """Abstract provider shared by Phase 1 Live ASR and Phase 2 Dry-Stem/Fingerprint engine."""
 
     kind: ProviderKind
 
@@ -108,13 +117,11 @@ class SubtitleProvider(ABC):
 
 
 class HybridArbiter:
-    """Arbitrates between Phase 2 exact fingerprint cues and Phase 1 Live ASR.
+    """Arbitrates between Phase 2 exact/dry-stem cues and Phase 1 WASAPI Live ASR.
 
-    When a high-confidence fingerprint lock is active, Live ASR emissions are
-    suppressed for `hold_seconds` so the user always sees the zero-latency
-    curated Chinese translation. When the fingerprint tracker loses lock (e.g.,
-    short spliced play-by-play or new season voice lines), Live ASR takes over
-    seamlessly.
+    When a Phase 2 commentary cue (FINGERPRINT or XAUDIO2_DRY) is active, noisy
+    WASAPI LIVE_ASR emissions are suppressed for `hold_seconds`. Arena PA/DJ
+    cues run on their own HUD lane and never suppress commentary.
     """
 
     def __init__(self, hold_seconds: float = 2.5) -> None:
@@ -123,12 +130,14 @@ class HybridArbiter:
 
     def accept(self, event: SubtitleEvent, now: float | None = None) -> bool:
         ts = time.monotonic() if now is None else now
-        if event.provider == ProviderKind.FINGERPRINT:
+        if event.channel == SubtitleChannel.PA_DJ:
+            return True
+        if event.provider in (ProviderKind.FINGERPRINT, ProviderKind.XAUDIO2_DRY):
             self._fingerprint_until = max(self._fingerprint_until, ts + self.hold_seconds)
             return True
         if event.provider == ProviderKind.SYSTEM:
             return True
-        # LIVE_ASR: allow only when fingerprint engine does not hold lock.
+        # LIVE_ASR: allow only when Phase 2 engine does not hold lock.
         return ts >= self._fingerprint_until
 
     def reset(self) -> None:
