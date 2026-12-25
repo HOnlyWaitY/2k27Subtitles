@@ -888,7 +888,12 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
 
         threading.Thread(target=_worker, name="pipeline-starter", daemon=True).start()
 
+    downloading = [False]
+
     def _prompt_and_download() -> None:
+        if downloading[0]:
+            QMessageBox.information(None, "下载进行中", "离线模型正在后台下载中，请等待当前下载完成。")
+            return
         assets = AssetManager(config)
         missing = assets.missing_assets()
         if not missing:
@@ -928,6 +933,7 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             hud.show_text("请先运行「Download-Models.bat」下载离线模型", "", "未就绪", 6.0)
             return
 
+        downloading[0] = True
         progress = QProgressDialog("正在准备下载离线模型...", "取消", 0, 100)
         progress.setWindowTitle("NBA 2K27 字幕模型下载")
         progress.setWindowModality(Qt.ApplicationModal)
@@ -946,6 +952,7 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
                 progress.setLabelText(f"正在下载：{label}\n已下载 {mb_r:.1f} MB...")
 
         def _on_done(ok: bool, err: str) -> None:
+            downloading[0] = False
             progress.close()
             if ok:
                 hud.show_text("离线模型校验通过，正在启动本地翻译引擎...", "", "启动中", 4.0)

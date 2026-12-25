@@ -276,7 +276,7 @@ void InitLogAndEnvLocked() {
     }
 
     if (g_logFile) {
-        LogLine("NBA 2K27 XAudio2.9 Dry-Stem Bridge v0.2.0 attached (commOverride=%u paOverride=%u)",
+        LogLine("NBA 2K27 XAudio2.9 Dry-Stem Bridge v0.2.1 attached (commOverride=%u paOverride=%u)",
                 g_overrideCommSubmix, g_overridePaSubmix);
     }
 }
@@ -685,9 +685,11 @@ HRESULT STDMETHODCALLTYPE Hook_CreateSourceVoice(
 
         uint32_t targetSubmix = FirstSendSubmixIdLocked(pSendList);
         uint8_t ch = pcmOk ? ClassifyVoiceChannelLocked(pSourceFormat, targetSubmix) : static_cast<uint8_t>(CH_NONE);
+        bool monoPcmCandidate = pcmOk && pSourceFormat && pSourceFormat->nChannels == 1 &&
+                                pSourceFormat->nSamplesPerSec >= 8000 && pSourceFormat->nSamplesPerSec <= 96000;
 
-        if (ch != CH_NONE) {
-            // Find free slot in tracked voice table
+        // Track voices routed to S8/S5 immediately, plus deferred-send mono voices that may be routed via SetOutputVoices later.
+        if (ch != CH_NONE || (monoPcmCandidate && targetSubmix == 0)) {
             int slot = -1;
             for (int i = 0; i < kMaxTrackedVoices; ++i) {
                 if (!g_voices[i].alive) {
@@ -731,6 +733,10 @@ HRESULT STDMETHODCALLTYPE Hook_CreateSubmixVoice(
                       : E_FAIL;
 
     if (SUCCEEDED(hr) && ppSubmixVoice && *ppSubmixVoice && g_locksReady) {
+        uint32_t notifyComm = 0;
+        uint32_t notifyPa = 0;
+        bool shouldNotifyHello = false;
+
         EnterCriticalSection(&g_stateLock);
         uint32_t newId = g_nextSubmixId++;
         uint32_t targetId = FirstSendSubmixIdLocked(pSendList);
@@ -780,8 +786,15 @@ HRESULT STDMETHODCALLTYPE Hook_CreateSubmixVoice(
             LogLine("LOCKED SUBMIX S%u (%uch %uHz -> S%u) as %s",
                     newId, InputChannels, InputSampleRate, targetId,
                     mapped == CH_COMMENTARY ? "COMMENTARY" : "PA_DJ");
+            notifyComm = g_commSubmixId;
+            notifyPa = g_paSubmixId;
+            shouldNotifyHello = true;
         }
         LeaveCriticalSection(&g_stateLock);
+
+        if (shouldNotifyHello && g_pipeConnected.load(std::memory_order_relaxed)) {
+            EnqueuePacket(MSG_HELLO, CH_NONE, 0, notifyComm, notifyPa, nullptr, 0);
+        }
     }
 
     return hr;

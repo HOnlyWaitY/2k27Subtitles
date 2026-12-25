@@ -27,7 +27,7 @@ from ..types import AudioChunk, RecognizedUtterance, StatusCallback
 
 VAD_WINDOW_SAMPLES = 512  # 32 ms at 16 kHz
 
-# Standalone filler words from color commentators that spam the HUD ("好球"/"是的").
+# Standalone filler / hallucination / dangling function words that spam the HUD or trigger LLM hallucinations.
 _FILLER_ONLY = frozenset(
     {
         "yeah",
@@ -46,8 +46,28 @@ _FILLER_ONLY = frozenset(
         "hmm",
         "mm",
         "mhm",
+        "mm hmm",
+        "uh huh",
         "huh",
         "wow",
+        "the",
+        "this",
+        "that",
+        "and",
+        "or",
+        "but",
+        "of",
+        "to",
+        "in",
+        "for",
+        "with",
+        "on",
+        "at",
+        "is",
+        "it",
+        "it's",
+        "a",
+        "an",
     }
 )
 _STRIP_PUNCT_RE = re.compile(r"[^a-z0-9'\s]+")

@@ -65,9 +65,15 @@ FLAG_FLOAT32 = 0x02
 
 TARGET_SR = 16000
 MIN_CLIP_SAMPLES_16K = int(TARGET_SR * 0.16)      # 160 ms (keeps short PA/DJ & crisp calls)
-IDLE_FLUSH_SECONDS = 0.14                         # NBA 2K27 submits full <=2.6s clips within 30-50 ms
-STREAM_SPLIT_SAMPLES_16K = int(TARGET_SR * 3.0)   # Split long monologues (>3.0s) cleanly at dry pauses
-STREAM_LOOKBACK_WINDOWS = 36                      # ~1.15 s trough search window
+# NBA 2K27 uses an 8-slot ring buffer per SourceVoice (8 x 340 ms = 2.714 s):
+# - Clips <= 2.55 s finish submitting in < 50 ms -> flush fast after 160 ms idle.
+# - Streaming clips > 2.71 s refill one 340 ms chunk every 340 ms -> NEVER flush
+#   earlier than 650 ms idle, otherwise every 340 ms refill gets chopped into confetti!
+SHORT_IDLE_FLUSH_SECONDS = 0.16
+STREAM_IDLE_FLUSH_SECONDS = 0.65
+STREAM_PREBUFFER_THRESHOLD_SAMPLES = int(TARGET_SR * 2.55)
+STREAM_SPLIT_SAMPLES_16K = int(TARGET_SR * 3.4)   # Split long monologues (>3.4s) cleanly at dry pauses
+STREAM_LOOKBACK_WINDOWS = 44                      # ~1.40 s trough search window
 STREAM_OVERLAP_SAMPLES = int(TARGET_SR * 0.064)   # 64 ms boundary safety overlap
 MAX_PAYLOAD_BYTES = 2 * 1024 * 1024               # 2 MB sanity cap per packet
 
@@ -255,9 +261,14 @@ class DryStemSessionProcessor:
         if msg_type == MSG_HELLO:
             if self._on_status:
                 cache_n = self.cache.count() if self.cache is not None else 0
-                self._on_status(
-                    f"已直连 NBA 2K27 XAudio2 干声（解说 S{voice_id} + DJ S{sample_rate}，本地缓存 {cache_n} 条）"
-                )
+                if voice_id == 0 and sample_rate == 0:
+                    self._on_status(
+                        f"已直连 NBA 2K27 XAudio2 桥接（等待游戏加载混音通道，本地缓存 {cache_n} 条）"
+                    )
+                else:
+                    self._on_status(
+                        f"已直连 NBA 2K27 XAudio2 干声（解说 S{voice_id} + DJ S{sample_rate}，本地缓存 {cache_n} 条）"
+                    )
             return
 
         channel = wire_channel_to_subtitle_channel(wire_channel)
@@ -326,13 +337,15 @@ class DryStemSessionProcessor:
                     self._emit_voice_buffer_locked(st, is_stream_slice=st.streamed_any, now=ts)
 
     def poll_timeouts(self, now: float | None = None) -> None:
-        """Flush pre-buffered short/mid clips once chunk submission pauses >= 140 ms."""
+        """Flush pre-buffered short clips fast (160ms) while letting 340ms streaming voices accumulate (650ms)."""
         ts = time.monotonic() if now is None else now
         with self._lock:
             for st in list(self._voices.values()):
                 if st.total_samples_16k < MIN_CLIP_SAMPLES_16K:
                     continue
-                if (ts - st.last_chunk_at) >= IDLE_FLUSH_SECONDS:
+                is_streaming = st.streamed_any or st.total_samples_16k >= STREAM_PREBUFFER_THRESHOLD_SAMPLES
+                idle_limit = STREAM_IDLE_FLUSH_SECONDS if is_streaming else SHORT_IDLE_FLUSH_SECONDS
+                if (ts - st.last_chunk_at) >= idle_limit:
                     self._emit_voice_buffer_locked(st, is_stream_slice=st.streamed_any, now=ts)
 
     def flush_all(self, now: float | None = None) -> None:
@@ -344,7 +357,7 @@ class DryStemSessionProcessor:
             self._voices.clear()
 
     def _stream_split_voice_locked(self, st: _VoiceState, now: float) -> None:
-        """Split a long continuous dry monologue (>3s) at the quietest natural word gap."""
+        """Split a long continuous dry monologue (>3.4s) at the quietest natural word gap."""
         audio = np.concatenate(st.chunks_16k) if len(st.chunks_16k) > 1 else st.chunks_16k[0]
         n_frames = audio.size // VAD_WINDOW_SAMPLES
         if n_frames < 16:
@@ -439,8 +452,10 @@ class DryStemSessionProcessor:
         dur_ms = (job.samples_16k.size / float(TARGET_SR)) * 1000.0
         if job.samples_16k.size < MIN_CLIP_SAMPLES_16K:
             return
-        # Skip digital silence buffers
-        if float(np.max(np.abs(job.samples_16k))) < 0.005:
+        # Skip digital silence or ultra-quiet breath tails (prevents Parakeet "Mm-hmm." hallucinations)
+        peak = float(np.max(np.abs(job.samples_16k)))
+        rms = float(np.sqrt(np.mean(np.square(job.samples_16k, dtype=np.float64))))
+        if peak < 0.010 or rms < 0.004:
             return
 
         exact_hash = ""

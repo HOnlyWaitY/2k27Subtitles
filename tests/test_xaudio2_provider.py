@@ -230,11 +230,11 @@ def test_long_dry_monologue_splits_at_quiet_trough() -> None:
     events: list[SubtitleEvent] = []
     proc.start(on_subtitle=events.append)
 
-    # Sustained speech (2.4s) + quiet word gap (0.25s) + sustained speech (0.85s) = 3.5s
+    # Sustained speech (2.4s) + quiet word gap (0.25s) + sustained speech (1.05s) = 3.7s (> 3.4s split threshold)
     t1 = np.arange(int(48000 * 2.4), dtype=np.float32) / 48000.0
     part1 = np.clip(np.round(np.sin(2.0 * np.pi * 300.0 * t1) * 0.5 * 32767.0), -32768, 32767).astype("<i2").tobytes()
     pause = np.zeros(int(48000 * 0.25), dtype="<i2").tobytes()
-    t2 = np.arange(int(48000 * 0.85), dtype=np.float32) / 48000.0
+    t2 = np.arange(int(48000 * 1.05), dtype=np.float32) / 48000.0
     part2 = np.clip(np.round(np.sin(2.0 * np.pi * 340.0 * t2) * 0.5 * 32767.0), -32768, 32767).astype("<i2").tobytes()
 
     # Keep synthetic timestamps ahead of real monotonic time so background ticker does not prematurely flush
@@ -248,7 +248,7 @@ def test_long_dry_monologue_splits_at_quiet_trough() -> None:
         time.sleep(0.02)
     assert len(events) == 1
     assert events[0].translation == "上半段故事解说。"
-    assert 2200.0 <= events[0].metrics.buf_ms <= 2800.0
+    assert 2200.0 <= events[0].metrics.buf_ms <= 2900.0
 
     # Sending VOICE_END flushes the remaining second half cleanly
     proc.handle_packet(MSG_VOICE_END, CH_COMMENTARY, 0, 401, 48000, b"", now=t0 + 1.0)
@@ -258,6 +258,73 @@ def test_long_dry_monologue_splits_at_quiet_trough() -> None:
     assert len(events) == 2
     assert events[1].translation == "下半段故事解说。"
     proc.stop(drain=True)
+
+
+def test_2k27_340ms_streaming_cadence_does_not_fragment() -> None:
+    """Replays NBA 2K27's exact 8x340ms pre-buffer burst + 340ms refill cadence.
+
+    Verifies that a 3.05s commentary line (8 burst chunks + 1 refill chunk 340ms later)
+    is NOT prematurely flushed at 2.71s + 0.34s confetti, and merges into ONE complete cue.
+    """
+    asr = _CountingAsr(["Welcome everyone to the NBA on 2K Sports!"])
+    trans = _CountingTranslator(
+        {"Welcome everyone to the NBA on 2K Sports!": "欢迎各位收看 2K 体育带来的 NBA 赛事！"}
+    )
+    proc = DryStemSessionProcessor(
+        audio_config=AudioConfig(enable_pa_channel=True, enable_dry_stem_cache=False),
+        recognizer=asr,
+        translator=trans,
+        glossary=_make_glossary(),
+        cache=None,
+    )
+    events: list[SubtitleEvent] = []
+    proc.start(on_subtitle=events.append)
+
+    chunk_340ms = _pcm16_48k_tone(310.0, 0.34, amp=0.5)
+    t0 = time.monotonic() + 60.0
+    proc.handle_packet(MSG_VOICE_CREATE, CH_COMMENTARY, 0, 501, 48000, b"", now=t0)
+
+    # Burst of 8 x 340 ms = 2.72 s within 30 ms
+    for i in range(8):
+        proc.handle_packet(MSG_AUDIO_CHUNK, CH_COMMENTARY, 0, 501, 48000, chunk_340ms, now=t0 + i * 0.004)
+
+    # Poll at +0.20s and +0.34s: MUST NOT flush early because total >= 2.55s (streaming voice!)
+    proc.poll_timeouts(now=t0 + 0.25)
+    proc.poll_timeouts(now=t0 + 0.36)
+    time.sleep(0.08)
+    assert len(events) == 0
+
+    # 9th 340ms chunk arrives at +0.37s -> total becomes 3.06s (< 3.4s split threshold)
+    proc.handle_packet(MSG_AUDIO_CHUNK, CH_COMMENTARY, 0, 501, 48000, chunk_340ms, now=t0 + 0.37)
+
+    # Poll at +0.37 + 0.34s (still < 0.65s): still waiting in case a 10th chunk arrives
+    proc.poll_timeouts(now=t0 + 0.71)
+    time.sleep(0.05)
+    assert len(events) == 0
+
+    # No 10th chunk arrives -> at +0.37 + 0.70s (>= 0.65s), flushes ONE complete 3.06s cue!
+    proc.poll_timeouts(now=t0 + 1.07)
+    deadline = time.monotonic() + 2.0
+    while len(events) < 1 and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    assert len(events) == 1
+    assert events[0].metrics.buf_ms > 2950.0
+    assert events[0].translation == "欢迎各位收看 2K 体育带来的 NBA 赛事！"
+    assert asr.calls == 1
+    proc.stop(drain=True)
+
+
+def test_mm_hmm_and_dangling_words_are_filtered_and_supersonics_fixed() -> None:
+    from nba2k_subtitles.audio.vad_asr import is_valid_speech_text
+
+    for junk in ("Mm-hmm.", "Uh-huh.", "The", "This", "It's", "and"):
+        assert is_valid_speech_text(junk) is False
+
+    glossary = _make_glossary()
+    assert glossary.correct_asr_text("We've got the Seattle Super Science tonight.") == (
+        "We've got the Seattle SuperSonics tonight."
+    )
 
 
 def test_hybrid_arbiter_dual_channel_and_xaudio2_priority() -> None:

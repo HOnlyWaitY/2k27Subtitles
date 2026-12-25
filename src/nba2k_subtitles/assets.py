@@ -468,7 +468,11 @@ class AssetManager:
             if part_path.exists():
                 prev_url = url_meta.read_text(encoding="utf-8").strip() if url_meta.exists() else ""
                 if prev_url != url:
-                    part_path.unlink(missing_ok=True)
+                    try:
+                        part_path.unlink(missing_ok=True)
+                    except PermissionError:
+                        # Another thread/process still holds the previous .part file; switch to a fresh temp path.
+                        part_path = downloads_dir / f"{spec.asset_id}_m{idx}{ext}.part"
             url_meta.write_text(url, encoding="utf-8")
 
             if status_cb:
