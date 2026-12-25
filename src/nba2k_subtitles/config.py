@@ -44,27 +44,32 @@ class AudioConfig:
 
 @dataclass
 class AsrConfig:
-    """Low-latency VAD + Parakeet TDT ASR settings with smart energy-trough splitting."""
+    """Low-latency VAD + Parakeet TDT ASR settings with adaptive noise floor & BPE hotwords."""
 
     model_id: str = "parakeet-tdt-0.6b-v2-int8"
-    # 6 CPU threads keeps Parakeet decode ~90-120ms while leaving GPU 100% for game + llama-server.
+    # 6 CPU threads keeps Parakeet decode ~110-160ms while leaving GPU 100% for game + llama-server.
     num_threads: int = 6
-    # Balanced threshold captures quiet sentence starts cleanly without clipping first words.
-    vad_threshold: float = 0.42
+    # Enable native sherpa-onnx Parakeet BPE hotword biasing (loaded from active season roster).
+    use_hotwords: bool = True
+    hotwords_score: float = 1.6
+    # Silero VAD threshold (works alongside adaptive noise floor so crowd beds don't stall VAD).
+    vad_threshold: float = 0.45
     # Clean end-of-sentence pause (ms).
-    min_silence_ms: int = 240
+    min_silence_ms: int = 220
     # Minimum speech length to send to ASR (ms).
-    min_speech_ms: int = 250
-    # After 2.4s of continuous speech, split at the first brief natural pause (~128ms).
-    soft_split_ms: int = 2400
-    # Maximum monologue length before energy-trough lookback split (matches Veyra's 4.2s Parakeet cap).
-    max_utterance_ms: int = 4200
+    min_speech_ms: int = 240
+    # After 1.9s of continuous speech, split on any brief natural pause (~128ms) or relative energy dip.
+    soft_split_ms: int = 1900
+    # Cap monologue buffering at 2.9s (cuts felt latency from ~4.4s down to ~2.2s while preserving trough cuts).
+    max_utterance_ms: int = 2900
     # Lookback window (ms) to find the quietest natural word gap instead of chopping mid-word.
-    cut_lookback_ms: int = 1100
+    cut_lookback_ms: int = 900
     # Overlap kept across splits (ms) to protect boundary consonants.
     split_overlap_ms: int = 128
-    # Minimum RMS energy in dBFS before feeding VAD (filters dead silence without clipping soft words).
-    noise_gate_db: float = -62.0
+    # Minimum RMS energy in dBFS before feeding VAD.
+    noise_gate_db: float = -60.0
+    # Adaptive noise floor margin (dB): frames within this margin of rolling arena noise bed count as quiet.
+    adaptive_noise_margin_db: float = 5.5
     # Emit early English draft text while speaker is still talking (useful if bilingual mode is on).
     enable_draft_preview: bool = False
     draft_interval_ms: int = 850
@@ -76,7 +81,7 @@ class TranslationConfig:
 
     # "local_llama" uses built-in managed llama-server; "openai_compatible" connects to an external URL.
     backend: str = "local_llama"
-    # Default model preset: "qwen2.5-3b-q4" (~45ms/line) or "qwen2.5-7b-q4" (~90ms/line, best accuracy on 5070 Ti),
+    # Default model preset: "qwen2.5-3b-q4" (~45ms/line) or "qwen2.5-7b-q4" (~110ms/line, best accuracy on 5070 Ti),
     # or "qwen2.5-1.5b-q4" (lightest).
     model_preset: str = "qwen2.5-3b-q4"
     # Runtime flavor for managed llama.cpp: "vulkan" (single ~30MB zip, zero CUDA toolkit needed, fast on 5070 Ti),
@@ -95,24 +100,26 @@ class TranslationConfig:
     # Request timeout (seconds). Warmup eliminates cold-start timeouts.
     timeout_s: float = 8.0
     # Drop queued utterances older than this age (ms) so subtitles never lag behind live play.
-    stale_drop_ms: int = 2400
+    stale_drop_ms: int = 2200
     # Maximum queued utterances waiting for translation (2 keeps back-to-back split halves intact).
     max_queue_size: int = 2
-    # Pass 1 previous line inside the user message (keeps SYSTEM_PROMPT 100% static for KV-cache!).
-    context_turns: int = 1
+    # Keep context_turns=0: prevents local 3B/7B models from re-translating previous plays & cuts LLM latency ~40%!
+    context_turns: int = 0
     # Cache size for repeated NBA 2K catchphrases.
     cache_size: int = 512
 
 
 @dataclass
 class GlossaryConfig:
-    """NBA terminology & MyCareer personalization."""
+    """NBA terminology, modular season rosters & MyCareer personalization."""
 
     glossary_path: str = ""
+    # Active modular season roster packs under `data/rosters/<pack>.json` (e.g. ["2003_04"]).
+    season_packs: list[str] = field(default_factory=lambda: ["2003_04"])
     # User's MyCareer custom player name, e.g. {"en": "MP", "zh": "主角"} or {"en": "Lin", "zh": "林"}
     mycareer_name_en: str = "MP"
     mycareer_name_zh: str = "MP"
-    # Optional active teams to prioritize in glossary matching, e.g. ["LAL", "BOS"].
+    # Optional active teams to prioritize in glossary matching, e.g. ["CLE", "ORL"].
     active_teams: list[str] = field(default_factory=list)
     # Custom user overrides: {"English Phrase": "中文译名"}
     custom_terms: dict[str, str] = field(default_factory=dict)

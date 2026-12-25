@@ -64,3 +64,29 @@ def test_mycareer_custom_player_name_override():
 
 def test_normalize_phrase():
     assert normalize_phrase("  From   Way Downtown!!! ") == "from way downtown"
+
+
+def test_2003_04_season_roster_pack_and_hotwords_export(tmp_path: Path):
+    from nba2k_subtitles.glossary import list_available_season_packs
+
+    packs = dict(list_available_season_packs())
+    assert "2003_04" in packs
+
+    g = _glossary(season_packs=["2003_04"])
+    assert "2003_04" in g.loaded_seasons
+    assert "McGrady" in g.correct_asr_text("Mug Crady with the ball.")
+    assert "and MP" in g.correct_asr_text("NMP throws it.")
+    assert "Kellogg" in g.correct_asr_text("I'm Kevin Harlan alongside Kellwogging.")
+    assert "David Aldridge" in g.correct_asr_text("and David Olders from the sideline.")
+
+    hints = g.format_prompt_hints("Tracy McGrady drives past Carlos Boozer and Ilgauskas!")
+    assert "Tracy McGrady=特雷西·麦克格雷迪" in hints
+    assert "Carlos Boozer=卡洛斯·布泽尔" in hints
+    assert "Ilgauskas=大Z" in hints
+
+    hw_path = g.export_asr_hotwords(tmp_path / "hotwords.txt")
+    content = hw_path.read_text(encoding="utf-8")
+    assert "McGrady" in content
+    assert "Ilgauskas" in content
+    assert "Boozer" in content
+

@@ -24,21 +24,39 @@ from ..types import (
 
 _PREFIX_RE = re.compile(r"^(?:译文|中文|翻译|字幕)\s*[:：]\s*")
 
-# Keep SYSTEM_PROMPT 100% static so llama-server reuses its KV-cache prefix across
-# every utterance, cutting prefill latency by ~3x!
+# Keep SYSTEM_PROMPT 100% static (with zero literal score/clock examples that small models
+# could hallucinate into unrelated cues!) so llama-server reuses its KV-cache prefix every call.
 SYSTEM_PROMPT = (
     "你是NBA 2K专业中文篮球解说字幕翻译。"
-    "将英文解说准确译为自然、地道、简练的单行简体中文（一般不超过26字）。"
-    "规则：1.必须只输出简体中文，严禁输出英文句子；"
-    "2.不要换行、不要解释、不要加引号；"
-    "3.准确翻译篮球时间与身高（如 two minutes into the second half=下半场刚打两分钟，1:44 left=还剩1分44秒，six foot seven=6尺7寸）；"
-    "4.若输入为长句的一部分，结合[上句]顺畅直译当前内容，不要重复翻译上句，也不要脑补无关内容。"
+    "将英文篮球解说准确译为自然、地道、简练的单行简体中文。"
+    "规则：1.必须全部使用简体中文，不得夹杂英文单词（除MP、NBA、MVP等极少数专有缩写）；"
+    "2.只译当前句，不要换行、不要解释、不要加引号、不要脑补无关内容；"
+    "3.准确翻译比赛剩余时间、比分差和球员身高。"
 )
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_EN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+_ALLOWED_EN_ACRONYMS = frozenset(
+    {"MP", "NBA", "MVP", "DPOY", "FMVP", "SGA", "OKC", "KD", "AD", "PJ", "TJ", "JR", "JJ", "CJ", "DJ", "TNT", "ESPN", "LOGO"}
+)
 
 
 def _has_chinese(text: str) -> bool:
     return bool(_CJK_RE.search(text))
+
+
+def has_english_leak(text: str) -> bool:
+    """Return True if output has no Chinese OR leaks untranslated English words like 'trailed'/'unreal'."""
+    if not text.strip():
+        return False
+    if not _has_chinese(text):
+        return True
+    for word in _EN_WORD_RE.findall(text):
+        if word.upper() in _ALLOWED_EN_ACRONYMS:
+            continue
+        # Any 3+ letter English word or 2+ letter lowercase word mixed into Chinese is a leak.
+        if len(word) >= 3 or word.islower():
+            return True
+    return False
 
 
 def _is_localhost_url(url: str) -> bool:
@@ -95,7 +113,6 @@ class NbaTranslator:
         self.config = config
         self.glossary = glossary
         self._owns_client = client is None
-        # Never send localhost (127.0.0.1) requests through a Windows system proxy / Clash!
         trust_env = not _is_localhost_url(self.base_url)
         self._client = client or httpx.Client(
             timeout=httpx.Timeout(config.timeout_s, connect=2.0),
@@ -123,7 +140,7 @@ class NbaTranslator:
                 self._cache.popitem(last=False)
 
     def build_messages(self, english_text: str, *, force_chinese: bool = False) -> list[dict[str, str]]:
-        """Keep system prompt 100% static for KV-cache hit; attach compact hints/context to user msg."""
+        """Keep system prompt 100% static for KV-cache hit; attach compact matched terms to user msg."""
         user_parts: list[str] = []
         hints = self.glossary.format_prompt_hints(english_text, limit=6)
         if hints:
@@ -131,7 +148,7 @@ class NbaTranslator:
         if self.config.context_turns > 0 and self._recent_en:
             user_parts.append(f"[上句:{self._recent_en[-1]}]")
         if force_chinese:
-            user_parts.append("请务必翻译成简体中文：")
+            user_parts.append("请把整句完全译成纯简体中文，不要留英文单词：")
         user_parts.append(english_text)
         return [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -144,7 +161,7 @@ class NbaTranslator:
             "messages": messages,
             "temperature": 0.1,
             "top_p": 0.9,
-            "max_tokens": 56,
+            "max_tokens": 52,
             "stop": ["\n"],
             "stream": False,
         }
@@ -158,10 +175,7 @@ class NbaTranslator:
         return clean_translation_output(str(data["choices"][0]["message"]["content"]))
 
     def translate(self, english_text: str) -> tuple[str, float, bool]:
-        """Translate an English NBA commentary utterance to single-line Chinese.
-
-        Returns `(chinese_text, elapsed_ms, cache_hit)`.
-        """
+        """Translate an English NBA commentary utterance to pure single-line Chinese."""
         t0 = time.perf_counter()
         corrected = self.glossary.correct_asr_text(english_text)
         if not corrected:
@@ -182,16 +196,18 @@ class NbaTranslator:
                 self._recent_en.append(corrected)
             return cached, (time.perf_counter() - t0) * 1000.0, True
 
-        # 3. Query local llama-server; retry once if small model mistakenly replies in English.
+        # 3. Query local llama-server; retry once if output leaks untranslated English words.
         zh = self._query_llm(self.build_messages(corrected, force_chinese=False))
-        if zh and not _has_chinese(zh):
+        if zh and has_english_leak(zh):
             retry_zh = self._query_llm(self.build_messages(corrected, force_chinese=True))
-            if retry_zh and _has_chinese(retry_zh):
+            if retry_zh and _has_chinese(retry_zh) and not has_english_leak(retry_zh):
+                zh = retry_zh
+            elif retry_zh and _has_chinese(retry_zh) and not _has_chinese(zh):
                 zh = retry_zh
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         if zh:
-            if _has_chinese(zh):
+            if _has_chinese(zh) and not has_english_leak(zh):
                 self._cache_put(cache_key, zh)
             if self.config.context_turns > 0:
                 self._recent_en.append(corrected)
@@ -252,6 +268,7 @@ class TranslationWorker:
                         speech_end_at=utterance.speech_end_at,
                         display_seconds=2.0,
                         metrics=LatencyMetrics(
+                            buf_ms=round(utterance.buf_ms, 1),
                             vad_wait_ms=utterance.vad_wait_ms,
                             asr_ms=utterance.asr_ms,
                             total_ms=utterance.vad_wait_ms + utterance.asr_ms,
@@ -273,6 +290,7 @@ class TranslationWorker:
             speech_end_at=utterance.speech_end_at,
             asr_ms=utterance.asr_ms,
             vad_wait_ms=utterance.vad_wait_ms,
+            buf_ms=utterance.buf_ms,
             is_draft=False,
         )
         max_q = max(1, int(self.config.max_queue_size))
@@ -333,6 +351,7 @@ class TranslationWorker:
                 speech_end_at=item.speech_end_at,
                 display_seconds=estimate_display_seconds(zh),
                 metrics=LatencyMetrics(
+                    buf_ms=round(item.buf_ms, 1),
                     vad_wait_ms=round(item.vad_wait_ms, 1),
                     asr_ms=round(item.asr_ms, 1),
                     translate_ms=round(translate_ms, 1),

@@ -34,6 +34,7 @@ class DisplayMode(str, Enum):
 class LatencyMetrics:
     """Per-utterance timing breakdown in milliseconds."""
 
+    buf_ms: float = 0.0
     vad_wait_ms: float = 0.0
     asr_ms: float = 0.0
     translate_ms: float = 0.0
@@ -80,6 +81,7 @@ class RecognizedUtterance:
     speech_end_at: float
     asr_ms: float
     vad_wait_ms: float
+    buf_ms: float = 0.0
     is_draft: bool = False
 
 

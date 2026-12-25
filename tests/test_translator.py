@@ -130,7 +130,7 @@ def test_system_prompt_is_static_for_kv_cache_and_localhost_bypasses_proxy():
 def test_translator_retries_when_model_replies_in_english():
     cfg = AppConfig()
     glossary = NbaGlossary(cfg.resolved_glossary_path(), cfg.glossary)
-    responses = iter(["Davis tough to stop when firing", "戴维斯手感火热时根本防不住"])
+    responses = iter(["魔术 trailed 6分", "魔术落后6分"])
 
     def _handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"choices": [{"message": {"content": next(responses)}}]})
@@ -138,10 +138,22 @@ def test_translator_retries_when_model_replies_in_english():
     client = httpx.Client(transport=httpx.MockTransport(_handler))
     tr = NbaTranslator("http://127.0.0.1:9999/v1", cfg.translation, glossary, client=client)
     try:
-        zh, _, hit = tr.translate("It is tough to contain Davis when he is on a roll.")
+        zh, _, hit = tr.translate("The Magic trail by six.")
         assert hit is False
-        assert zh == "戴维斯手感火热时根本防不住"
+        assert zh == "魔术落后6分"
     finally:
         client.close()
+
+
+def test_has_english_leak_catches_mixed_words_and_allows_acronyms():
+    from nba2k_subtitles.translate.translator import has_english_leak
+
+    assert has_english_leak("魔术 trailed 6分") is True
+    assert has_english_leak("杰伊表现 Outstanding") is True
+    assert has_english_leak("太 unreal 了") is True
+    assert has_english_leak("格reg怎么看？") is True
+    assert has_english_leak("MP 拿到两双，真是 NBA 级表现！") is False
+    assert has_english_leak("PJ 塔克命中超远 Logo 三分！") is False
+
 
 

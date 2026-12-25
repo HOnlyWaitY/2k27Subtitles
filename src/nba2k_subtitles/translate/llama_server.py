@@ -139,6 +139,8 @@ class ManagedLlamaServer:
             str(gpu_layers),
             "-np",
             "1",
+            "-fa",
+            "auto",
             "--no-webui",
         ]
         if gpu_choice is not None:
@@ -212,9 +214,11 @@ class ManagedLlamaServer:
         raise TimeoutError(f"等待本地 llama-server 就绪超时 ({timeout_s:.0f}s):\n{tail}")
 
     def _warmup(self, on_status: StatusCallback | None = None) -> None:
-        """Run a tiny warmup completion so Vulkan shader compilation completes before live play."""
+        """Warm up Vulkan shaders and exact SYSTEM_PROMPT KV-cache prefix before live play."""
+        from .translator import SYSTEM_PROMPT
+
         if on_status:
-            on_status("正在预热 GPU 着色器与 KV 缓存（首次需 2-5 秒，避免首句超时）...")
+            on_status("正在预热 GPU 着色器与正式提示词 KV 缓存（避免首句慢/超时）...")
         t0 = time.perf_counter()
         try:
             with httpx.Client(timeout=httpx.Timeout(30.0, connect=3.0), trust_env=False) as client:
@@ -223,17 +227,17 @@ class ManagedLlamaServer:
                     json={
                         "model": "local",
                         "messages": [
-                            {"role": "system", "content": "Translate NBA English to concise Chinese."},
-                            {"role": "user", "content": "Good shot."},
+                            {"role": "system", "content": SYSTEM_PROMPT},
+                            {"role": "user", "content": "Good shot by McGrady."},
                         ],
-                        "temperature": 0.0,
-                        "max_tokens": 8,
+                        "temperature": 0.1,
+                        "max_tokens": 12,
                         "stream": False,
                     },
                 )
             ms = (time.perf_counter() - t0) * 1000.0
             if on_status:
-                on_status(f"GPU 预热完成 ({ms:.0f} ms)")
+                on_status(f"GPU 与 KV 缓存预热完成 ({ms:.0f} ms)")
         except Exception as exc:
             if on_status:
                 on_status(f"预热跳过 ({exc})")

@@ -324,7 +324,7 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
                 m = event.metrics
                 _append_log(
                     "SUB",
-                    f"#{event.utterance_id} VAD={m.vad_wait_ms:.0f}ms ASR={m.asr_ms:.0f}ms "
+                    f"#{event.utterance_id} BUF={m.buf_ms:.0f}ms VAD={m.vad_wait_ms:.0f}ms ASR={m.asr_ms:.0f}ms "
                     f"LLM={m.translate_ms:.0f}ms 总计={m.total_ms:.0f}ms "
                     f"{'[CACHE] ' if m.cache_hit else ''}| 中: {event.translation} | 英: {event.original}",
                 )
@@ -454,6 +454,18 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             dir_row.addWidget(browse_btn)
             form.addRow("模型存放目录:", dir_row)
 
+            from ..glossary import list_available_season_packs
+
+            self.season_combo = QComboBox()
+            self.season_combo.addItem("仅基础现代名单（不含经典赛季包）", "")
+            for sid, label in list_available_season_packs():
+                self.season_combo.addItem(label, sid)
+            cur_season = cfg.glossary.season_packs[0] if cfg.glossary.season_packs else ""
+            s_idx = self.season_combo.findData(cur_season)
+            if s_idx >= 0:
+                self.season_combo.setCurrentIndex(s_idx)
+            form.addRow("NBA 赛季名单包:", self.season_combo)
+
             self.mc_en_edit = QLineEdit(cfg.glossary.mycareer_name_en)
             self.mc_zh_edit = QLineEdit(cfg.glossary.mycareer_name_zh)
             form.addRow("MyCareer 球员英文名:", self.mc_en_edit)
@@ -507,10 +519,10 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             self.hud_win.show_event(
                 SubtitleEvent(
                     utterance_id=0,
-                    original="Curry steps back from way downtown — BANG!",
-                    translation="库里弧顶后撤步超远三分——一箭穿心！",
+                    original="McGrady steps back from way downtown — BANG!",
+                    translation="麦迪弧顶后撤步超远三分——一箭穿心！",
                     display_seconds=5.0,
-                    metrics=LatencyMetrics(vad_wait_ms=260, asr_ms=140, translate_ms=95, total_ms=495),
+                    metrics=LatencyMetrics(buf_ms=1800, vad_wait_ms=220, asr_ms=130, translate_ms=95, total_ms=445),
                 )
             )
 
@@ -525,6 +537,8 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             self.cfg.hud.show_latency_badge = self.latency_check.isChecked()
             self.cfg.audio.device = str(self.device_combo.currentData())
             self.cfg.translation.model_preset = str(self.model_combo.currentData())
+            chosen_season = str(self.season_combo.currentData())
+            self.cfg.glossary.season_packs = [chosen_season] if chosen_season else []
             self.pipeline.glossary.set_mycareer_name(self.mc_en_edit.text(), self.mc_zh_edit.text())
             self.cfg.save(config_path)
             self.hud_win.apply_style()

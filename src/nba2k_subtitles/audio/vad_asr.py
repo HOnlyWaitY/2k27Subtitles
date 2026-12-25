@@ -164,25 +164,60 @@ class SherpaSileroVad:
 
 
 class SherpaParakeetRecognizer:
-    """Wrapper over sherpa-onnx Parakeet TDT 0.6B v2 (int8) English recognizer."""
+    """Wrapper over sherpa-onnx Parakeet TDT 0.6B v2 (int8) with optional BPE hotwords."""
 
-    def __init__(self, model_dir: Path, num_threads: int = 6) -> None:
+    def __init__(
+        self,
+        model_dir: Path,
+        num_threads: int = 6,
+        hotwords_file: Path | None = None,
+        hotwords_score: float = 1.6,
+    ) -> None:
         import sherpa_onnx
 
         encoder = model_dir / "encoder.int8.onnx"
         decoder = model_dir / "decoder.int8.onnx"
         joiner = model_dir / "joiner.int8.onnx"
         tokens = model_dir / "tokens.txt"
+        bpe_vocab = model_dir / "bpe.vocab"
         for f in (encoder, decoder, joiner, tokens):
             if not f.exists():
                 raise FileNotFoundError(f"Missing Parakeet ASR model file: {f}")
+
+        self.hotwords_active = False
+        threads = max(1, min(8, int(num_threads)))
+
+        if hotwords_file is not None and hotwords_file.is_file() and bpe_vocab.is_file():
+            try:
+                self._recognizer = sherpa_onnx.OfflineRecognizer.from_transducer(
+                    encoder=str(encoder),
+                    decoder=str(decoder),
+                    joiner=str(joiner),
+                    tokens=str(tokens),
+                    num_threads=threads,
+                    sample_rate=16000,
+                    feature_dim=80,
+                    decoding_method="modified_beam_search",
+                    max_active_paths=4,
+                    modeling_unit="bpe",
+                    bpe_vocab=str(bpe_vocab),
+                    hotwords_file=str(hotwords_file),
+                    hotwords_score=float(hotwords_score),
+                    model_type="nemo_transducer",
+                    provider="cpu",
+                )
+                self.hotwords_active = True
+                return
+            except Exception:
+                # Safe fallback to greedy_search if hotword decoding ever fails.
+                self.hotwords_active = False
 
         self._recognizer = sherpa_onnx.OfflineRecognizer.from_transducer(
             encoder=str(encoder),
             decoder=str(decoder),
             joiner=str(joiner),
             tokens=str(tokens),
-            num_threads=max(1, min(8, int(num_threads))),
+            num_threads=threads,
             sample_rate=16000,
             feature_dim=80,
             decoding_method="greedy_search",
@@ -198,7 +233,7 @@ class SherpaParakeetRecognizer:
 
 
 class VadAsrEngine:
-    """Streaming audio framer + smart energy-trough VAD utterance cutter + background ASR worker."""
+    """Streaming audio framer + adaptive-noise VAD cutter + background ASR worker."""
 
     def __init__(
         self,
@@ -229,9 +264,12 @@ class VadAsrEngine:
         self._lookback_windows = max(6, int(round(config.cut_lookback_ms / self._window_ms)))
         self._overlap_windows = max(0, int(round(config.split_overlap_ms / self._window_ms)))
         self._draft_windows = max(4, int(round(config.draft_interval_ms / self._window_ms)))
+        self._adaptive_margin_db = float(getattr(config, "adaptive_noise_margin_db", 5.5))
 
         # Keep 6 pre-roll windows (192 ms) so quiet first syllables are never clipped.
         self._pre_roll: deque[np.ndarray] = deque(maxlen=6)
+        # Rolling 3-second RMS history (96 windows, like Veyra's noiseTrackingWindows) for arena floor estimation.
+        self._noise_history_db: deque[float] = deque(maxlen=96)
         self._residual = np.empty(0, dtype=np.float32)
         self._speech_frames: list[np.ndarray] = []
         self._in_speech = False
@@ -241,7 +279,7 @@ class VadAsrEngine:
         self._utterance_seq = 0
         self._dropped_segments = 0
 
-        self._queue: queue.Queue[tuple[int, np.ndarray, float, float, float, bool] | None] = queue.Queue()
+        self._queue: queue.Queue[tuple[int, np.ndarray, float, float, float, float, bool] | None] = queue.Queue()
         self._on_utterance: Callable[[RecognizedUtterance], None] | None = None
         self._on_status: StatusCallback | None = None
         self._worker: threading.Thread | None = None
@@ -301,9 +339,30 @@ class VadAsrEngine:
         self._silence_count = 0
         self._windows_since_draft = 0
 
+    def _is_near_arena_noise_floor(self, db: float) -> bool:
+        """Detect relative quiet dips against live arena crowd/music floor."""
+        if len(self._noise_history_db) < 24:
+            return False
+        ordered = sorted(self._noise_history_db)
+        floor_db = ordered[len(ordered) // 5]  # 20th percentile = live background bed
+        return db <= floor_db + self._adaptive_margin_db
+
     def _process_window(self, frame: np.ndarray, ts: float) -> None:
-        loud_enough = rms_dbfs(frame) >= self.config.noise_gate_db
+        db = rms_dbfs(frame)
+        if db > -110.0:
+            self._noise_history_db.append(db)
+        loud_enough = db >= self.config.noise_gate_db
         speech = self.vad.is_speech(frame) if loud_enough else False
+
+        # Once past soft_split_ms (~1.9s), treat relative dips down to the arena floor as pauses
+        # so Silero doesn't stall until max_utterance_ms during continuous crowd roar.
+        if (
+            speech
+            and self._in_speech
+            and len(self._speech_frames) >= self._soft_speech_windows
+            and self._is_near_arena_noise_floor(db)
+        ):
+            speech = False
 
         if speech:
             if not self._in_speech:
@@ -323,9 +382,9 @@ class VadAsrEngine:
             ):
                 self._windows_since_draft = 0
                 pcm = np.concatenate(self._speech_frames)
-                self._enqueue(pcm, self._speech_start_ts, ts, vad_wait_ms=0.0, is_draft=True)
+                buf_ms = len(pcm) * 1000.0 / float(self.sample_rate)
+                self._enqueue(pcm, self._speech_start_ts, ts, vad_wait_ms=0.0, buf_ms=buf_ms, is_draft=True)
 
-            # Max monologue reached: cut at quietest natural word gap inside lookback window.
             if len(self._speech_frames) >= self._max_speech_windows:
                 self._commit_segment(end_ts=ts, vad_wait_ms=0.0, smart_trough_cut=True)
         else:
@@ -333,7 +392,6 @@ class VadAsrEngine:
             if self._in_speech:
                 self._speech_frames.append(frame)
                 self._silence_count += 1
-                # If already past soft_split_ms (~2.4s), a brief 128ms breath pause is an ideal clause cut.
                 required_silence = (
                     self._soft_silence_windows
                     if len(self._speech_frames) >= self._soft_speech_windows
@@ -361,7 +419,6 @@ class VadAsrEngine:
             carry_start = max(0, cut_idx - min(2, self._overlap_windows))
             tail_frames = self._speech_frames[carry_start:]
             pcm = np.concatenate(emit_frames)
-            # Keep tail audio seamlessly as the beginning of the next utterance!
             self._speech_frames = list(tail_frames)
             self._in_speech = bool(self._speech_frames)
             self._speech_start_ts = end_ts
@@ -370,7 +427,8 @@ class VadAsrEngine:
         else:
             pcm = np.concatenate(self._speech_frames)
             self._reset_speech_buffer()
-        self._enqueue(pcm, start_ts, end_ts, vad_wait_ms=vad_wait_ms, is_draft=False)
+        buf_ms = len(pcm) * 1000.0 / float(self.sample_rate)
+        self._enqueue(pcm, start_ts, end_ts, vad_wait_ms=vad_wait_ms, buf_ms=buf_ms, is_draft=False)
 
     def _enqueue(
         self,
@@ -378,6 +436,7 @@ class VadAsrEngine:
         start_ts: float,
         end_ts: float,
         vad_wait_ms: float,
+        buf_ms: float,
         is_draft: bool,
     ) -> None:
         while self._queue.qsize() >= self.max_pending:
@@ -392,14 +451,14 @@ class VadAsrEngine:
         if not is_draft:
             self._utterance_seq += 1
         uid = self._utterance_seq
-        self._queue.put((uid, pcm, start_ts, end_ts, vad_wait_ms, is_draft))
+        self._queue.put((uid, pcm, start_ts, end_ts, vad_wait_ms, buf_ms, is_draft))
 
     def _decode_loop(self) -> None:
         while True:
             item = self._queue.get()
             if item is None:
                 break
-            uid, pcm, start_ts, end_ts, vad_wait_ms, is_draft = item
+            uid, pcm, start_ts, end_ts, vad_wait_ms, buf_ms, is_draft = item
             t0 = time.perf_counter()
             try:
                 text = self.recognizer.decode(pcm, self.sample_rate)
@@ -419,6 +478,7 @@ class VadAsrEngine:
                         speech_end_at=end_ts,
                         asr_ms=asr_ms,
                         vad_wait_ms=vad_wait_ms,
+                        buf_ms=buf_ms,
                         is_draft=is_draft,
                     )
                 )

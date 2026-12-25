@@ -1,13 +1,12 @@
-"""NBA glossary engine: phonetic post-correction, instant catchphrases, and dynamic prompt hints."""
+"""NBA glossary engine: modular season rosters, ASR phonetic corrections, instant catchphrases, and BPE hotwords."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
 import re
-from typing import Iterable
 
-from .config import GlossaryConfig
+from .config import GlossaryConfig, project_root
 
 
 _PUNCT_RE = re.compile(r"[^a-z0-9'\s-]+")
@@ -21,12 +20,34 @@ def normalize_phrase(text: str) -> str:
     return _SPACE_RE.sub(" ", cleaned).strip()
 
 
-class NbaGlossary:
-    """Fast regex-backed NBA entity matcher and ASR phonetic corrector.
+def rosters_dir() -> Path:
+    """Return directory containing modular season roster JSON files (e.g. 2003_04.json)."""
+    return project_root() / "data" / "rosters"
 
-    Instead of dumping hundreds of names into every LLM prompt (which increases
-    TTFT and hurts small-model accuracy), `match_terms` scans the recognized
-    utterance in <0.5 ms and injects only the 1-6 terms actually mentioned.
+
+def list_available_season_packs() -> list[tuple[str, str]]:
+    """Discover all available `(season_id, display_name)` packs in `data/rosters/`."""
+    rdir = rosters_dir()
+    if not rdir.is_dir():
+        return []
+    packs: list[tuple[str, str]] = []
+    for p in sorted(rdir.glob("*.json")):
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            sid = str(raw.get("season") or p.stem)
+            label = str(raw.get("display_name") or sid)
+            packs.append((sid, label))
+        except Exception:
+            continue
+    return packs
+
+
+class NbaGlossary:
+    """Fast regex-backed NBA entity matcher, phonetic corrector, and ASR hotword exporter.
+
+    Loads the base `data/nba_glossary.json` plus any enabled modular season packs
+    from `data/rosters/<season>.json` (e.g., `2003_04.json`), so new eras/seasons
+    can be added simply by dropping a JSON roster file into `data/rosters/`.
     """
 
     def __init__(
@@ -36,12 +57,16 @@ class NbaGlossary:
     ) -> None:
         self.config = config or GlossaryConfig()
         self.terms: dict[str, str] = {}
+        self._phonetic_raw: dict[str, str] = {}
         self.phonetic_corrections: list[tuple[re.Pattern[str], str]] = []
         self.catchphrases: dict[str, str] = {}
+        self.hotwords: list[str] = []
         self._term_patterns: list[tuple[re.Pattern[str], str, str]] = []
+        self.loaded_seasons: list[str] = []
 
         if glossary_path is not None and glossary_path.exists():
             self._load_file(glossary_path)
+        self._load_season_packs()
         self._apply_user_overrides()
         self._compile_matchers()
 
@@ -52,7 +77,6 @@ class NbaGlossary:
         for abbr, info in raw.get("teams", {}).items():
             zh = str(info["zh"])
             for alias in info.get("en", []):
-                # Keep all teams available; active teams simply rank earlier if needed.
                 self.terms[str(alias)] = zh
             if abbr.upper() in active_teams:
                 self.terms[abbr.upper()] = zh
@@ -63,26 +87,46 @@ class NbaGlossary:
         for en, zh in raw.get("terms", {}).items():
             self.terms[str(en)] = str(zh)
 
-        for wrong, right in sorted(
-            raw.get("phonetic_corrections", {}).items(),
-            key=lambda kv: len(kv[0]),
-            reverse=True,
-        ):
-            pat = re.compile(rf"(?<!\w){re.escape(str(wrong))}(?!\w)", re.IGNORECASE)
-            self.phonetic_corrections.append((pat, str(right)))
+        for wrong, right in raw.get("phonetic_corrections", {}).items():
+            self._phonetic_raw[str(wrong).lower()] = str(right)
 
         for phrase, zh in raw.get("catchphrases", {}).items():
             self.catchphrases[normalize_phrase(str(phrase))] = str(zh)
 
+        for hw in raw.get("hotwords", []):
+            val = str(hw).strip()
+            if val and val not in self.hotwords:
+                self.hotwords.append(val)
+
+    def _load_season_packs(self) -> None:
+        rdir = rosters_dir()
+        if not rdir.is_dir():
+            return
+        for pack_id in self.config.season_packs:
+            clean_id = pack_id.strip()
+            if not clean_id:
+                continue
+            p = rdir / f"{clean_id}.json"
+            if p.is_file():
+                self._load_file(p)
+                self.loaded_seasons.append(clean_id)
+
     def _apply_user_overrides(self) -> None:
         if self.config.mycareer_name_en.strip() and self.config.mycareer_name_zh.strip():
-            self.terms[self.config.mycareer_name_en.strip()] = self.config.mycareer_name_zh.strip()
+            en_name = self.config.mycareer_name_en.strip()
+            self.terms[en_name] = self.config.mycareer_name_zh.strip()
+            if en_name not in self.hotwords:
+                self.hotwords.insert(0, en_name)
         for en, zh in self.config.custom_terms.items():
             if en.strip() and zh.strip():
                 self.terms[en.strip()] = zh.strip()
 
     def _compile_matchers(self) -> None:
-        # Longest terms first so "LeBron James" matches before "LeBron" and "pick-and-roll" before "pick".
+        self.phonetic_corrections = [
+            (re.compile(rf"(?<!\w){re.escape(wrong)}(?!\w)", re.IGNORECASE), right)
+            for wrong, right in sorted(self._phonetic_raw.items(), key=lambda kv: len(kv[0]), reverse=True)
+        ]
+        # Longest terms first so "Tracy McGrady" matches before "McGrady".
         items = sorted(self.terms.items(), key=lambda kv: len(kv[0]), reverse=True)
         self._term_patterns = [
             (re.compile(rf"(?<!\w){re.escape(en)}(?!\w)", re.IGNORECASE), en, zh)
@@ -137,6 +181,25 @@ class NbaGlossary:
         if not pairs:
             return ""
         return "、".join(f"{en}={zh}" for en, zh in pairs)
+
+    def export_asr_hotwords(self, output_path: Path, limit: int = 240) -> Path:
+        """Write active season player/commentator names as a sherpa-onnx hotwords file."""
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        seen: set[str] = set()
+        lines: list[str] = []
+        for phrase in self.hotwords:
+            clean = " ".join(phrase.replace("'", "").split())
+            if not clean or len(clean) < 2:
+                continue
+            key = clean.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            lines.append(clean)
+            if len(lines) >= limit:
+                break
+        output_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        return output_path
 
     def set_mycareer_name(self, name_en: str, name_zh: str) -> None:
         """Dynamically update custom MyCareer player name."""

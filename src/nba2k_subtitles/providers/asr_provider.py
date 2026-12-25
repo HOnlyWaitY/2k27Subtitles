@@ -118,12 +118,22 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
                 raise FileNotFoundError(
                     f"未找到 Parakeet 语音识别模型 ({paths.parakeet_dir})，请先运行：nba2k-subtitles download"
                 )
+            hotwords_file = None
+            if self.config.asr.use_hotwords and self.glossary.hotwords:
+                hotwords_file = self.glossary.export_asr_hotwords(paths.parakeet_dir / "active_hotwords.txt")
             if on_status:
-                on_status(f"正在加载 Parakeet TDT 0.6B ASR 模型（CPU {self.config.asr.num_threads} 线程）...")
+                seasons = ",".join(self.glossary.loaded_seasons) or "基础词典"
+                on_status(
+                    f"正在加载 Parakeet TDT 0.6B ASR 模型（CPU {self.config.asr.num_threads} 线程，赛季词库：{seasons}）..."
+                )
             recognizer = SherpaParakeetRecognizer(
                 model_dir=paths.parakeet_dir,
                 num_threads=self.config.asr.num_threads,
+                hotwords_file=hotwords_file,
+                hotwords_score=self.config.asr.hotwords_score,
             )
+            if on_status and getattr(recognizer, "hotwords_active", False):
+                on_status(f"已启用 Parakeet BPE 球星热词偏置（{len(self.glossary.hotwords)} 词）")
 
         self._asr_engine = VadAsrEngine(
             config=self.config.asr,

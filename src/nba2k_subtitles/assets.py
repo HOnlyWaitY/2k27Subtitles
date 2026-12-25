@@ -153,6 +153,26 @@ PARAKEET_ASR_ASSETS: tuple[AssetSpec, ...] = (
             ),
         ),
     ),
+    AssetSpec(
+        asset_id="parakeet-bpe-vocab",
+        display_name="Parakeet TDT 0.6B 热词编码表 bpe.vocab (~12 KB)",
+        relative_target=f"{PARAKEET_ASR_DIR}/bpe.vocab",
+        required_files=(f"{PARAKEET_ASR_DIR}/bpe.vocab",),
+        urls_global=(
+            "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/resolve/main/bpe.vocab",
+        ),
+        urls_china=(
+            "https://hf-mirror.com/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/resolve/main/bpe.vocab",
+        ),
+        approx_mb=1,
+        file_checks=(
+            FileCheck(
+                f"{PARAKEET_ASR_DIR}/bpe.vocab",
+                exact_bytes=12441,
+                sha256="23286427234a08393da0a6511bbccaf8edab3dc77378279d8b129137a235dbbb",
+            ),
+        ),
+    ),
 )
 
 LLAMA_RUNTIMES: dict[str, AssetSpec] = {

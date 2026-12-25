@@ -25,6 +25,7 @@ def test_asset_manager_rejects_corrupt_or_truncated_files(tmp_path: Path):
     assert "parakeet-decoder" in ids
     assert "parakeet-joiner" in ids
     assert "parakeet-tokens" in ids
+    assert "parakeet-bpe-vocab" in ids
     assert "llama-server-vulkan" in ids
     assert "qwen2.5-3b-q4" in ids
 
