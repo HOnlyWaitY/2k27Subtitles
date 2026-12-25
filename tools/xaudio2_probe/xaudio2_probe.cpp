@@ -214,9 +214,9 @@ uint32_t g_totalSourceCreated = 0;
 // WAV Sample Capture Slots (RAM-buffered, flushed by background thread)
 // ---------------------------------------------------------------------------
 
-constexpr int kMaxWavSlots = 16;
-constexpr uint32_t kMaxWavDurationSec = 8;
-constexpr uint32_t kMaxWavBytesPerSlot = 48000u * 2u * 2u * kMaxWavDurationSec; // ~1.5 MB PCM16 stereo max
+constexpr int kMaxWavSlots = 24;
+constexpr uint32_t kMaxWavDurationSec = 12;
+constexpr uint32_t kMaxWavBytesPerSlot = 48000u * 2u * 2u * kMaxWavDurationSec; // ~2.3 MB PCM16 stereo max
 
 struct WavCaptureSlot {
     bool allocated = false;
@@ -310,7 +310,7 @@ void InitPathsAndLog() {
         char exeUtf8[MAX_PATH * 2] = {};
         WideCharToMultiByte(CP_UTF8, 0, exePath, -1, exeUtf8, sizeof(exeUtf8), nullptr, nullptr);
         LogLineLocked("============================================================");
-        LogLineLocked("NBA 2K27 XAudio2.9 Offline Probe v0.1 attached");
+        LogLineLocked("NBA 2K27 XAudio2.9 Offline Probe v0.2 (S8/S5/S14 Mono Target) attached");
         LogLineLocked("Host EXE: %s", exeUtf8);
         LogLineLocked("============================================================");
     }
@@ -442,27 +442,26 @@ int MaybeAllocateWavSlotLocked(SourceInfo* src, ULONGLONG nowMs) {
         return -1;
     }
 
-    // Reserve slots across 3 time windows so menu music doesn't fill every slot:
-    //   window 0 (0..59s):   up to 2 slots
-    //   window 1 (60..119s): up to 7 slots (in-game match)
-    //   window 2 (>=120s):   up to 7 slots (mid-game commentary)
-    uint32_t win = nowMs < 60000ULL ? 0u : (nowMs < 120000ULL ? 1u : 2u);
-    int winLimit = (win == 0u) ? 2 : 7;
-    int winUsed = 0;
-    int sameSubmixInWin = 0;
+    // Skip known non-commentary submixes confirmed in v0.1:
+    //   S17, S21 = arena crowd loops; S24 = SFX/UI; S20 = menu BGM
+    uint32_t sm = src->sendTargetId;
+    if (sm == 17u || sm == 20u || sm == 21u || sm == 24u) {
+        return -1;
+    }
 
+    int submixLimit = 2;
+    if (sm == 8u) submixLimit = 8;        // Primary 1ch 48kHz candidate (Commentary)
+    else if (sm == 5u) submixLimit = 4;   // Secondary 1ch 48kHz candidate (PA / chatter)
+    else if (sm == 14u) submixLimit = 3;  // Other 1ch 48kHz submix (studio / interview)
+
+    int sameSubmixTotal = 0;
     for (int i = 0; i < kMaxWavSlots; ++i) {
-        if (g_wavSlots[i].allocated && g_wavSlots[i].windowTag == win) {
-            ++winUsed;
-            if (g_wavSlots[i].submixId == src->sendTargetId &&
-                g_wavSlots[i].channels == src->channels) {
-                ++sameSubmixInWin;
-            }
+        if (g_wavSlots[i].allocated && g_wavSlots[i].submixId == sm) {
+            ++sameSubmixTotal;
         }
     }
-    if (winUsed >= winLimit) return -1;
-    // Capture at most 2 samples per (submixId, channels) per window so we get diversity
-    if (sameSubmixInWin >= 2) return -1;
+    if (sameSubmixTotal >= submixLimit) return -1;
+    uint32_t win = (src->channels == 1u) ? 1u : 2u;
 
     int freeIdx = -1;
     for (int i = 0; i < kMaxWavSlots; ++i) {
@@ -783,6 +782,21 @@ void STDMETHODCALLTYPE Hook_SrcDestroyVoice(IXAudio2Voice* This) {
             if (sv->wavSlot >= 0) {
                 g_wavSlots[sv->wavSlot].readyToFlush = true;
             }
+            if (sv->channels == 1u || sv->sendTargetId == 8u || sv->sendTargetId == 5u ||
+                sv->sendTargetId == 14u || sv->sendTargetId == 4u || sv->sendTargetId == 25u) {
+                ULONGLONG nowMs = ElapsedMs();
+                double lifeSec = static_cast<double>(nowMs - sv->createdAtMs) / 1000.0;
+                double submitSpanSec = sv->lastSubmitMs >= sv->createdAtMs
+                                           ? static_cast<double>(sv->lastSubmitMs - sv->createdAtMs) / 1000.0
+                                           : 0.0;
+                double byteRate = static_cast<double>(sv->sampleRate) *
+                                  static_cast<double>(sv->blockAlign > 0 ? sv->blockAlign : 2);
+                double audioSec = byteRate > 0.0 ? static_cast<double>(sv->totalBytes) / byteRate : 0.0;
+                LogLineLocked("END_VOICE V%-4u -> S%-2u %uch submits=%llu audio=%.2fs submitSpan=%.2fs life=%.2fs rms=%.3f",
+                              sv->id, sv->sendTargetId, static_cast<unsigned>(sv->channels),
+                              static_cast<unsigned long long>(sv->submitCount),
+                              audioSec, submitSpanSec, lifeSec, sv->peakRms);
+            }
         }
         LeaveCriticalSection(&g_lock);
     }
@@ -949,7 +963,10 @@ HRESULT STDMETHODCALLTYPE Hook_CreateSourceVoice(
             s.wavSlot = -1;
         }
 
-        if (newId <= 150 || (newId % 100 == 0)) {
+        bool isCandidate = (pSourceFormat && pSourceFormat->nChannels == 1u) ||
+                           targetSubmix == 8u || targetSubmix == 5u || targetSubmix == 14u ||
+                           targetSubmix == 4u || targetSubmix == 25u;
+        if (isCandidate || newId <= 40 || (newId % 200 == 0)) {
             LogLineLocked("CREATE_SRC V%-4u ptr=%p fmt=0x%04X(%s) %uch %uHz %ubit -> S%u flags=0x%X cb=%p fx=%u",
                           newId, svPtr,
                           pSourceFormat ? pSourceFormat->wFormatTag : 0u,
