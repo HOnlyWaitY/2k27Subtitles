@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nba2k-subtitles"
-version = "0.1.0"
+version = "0.1.1"
 description = "Low-latency local offline Chinese subtitles for NBA 2K27 commentary, inspired by Veyra-NRVideo."
 readme = "README.md"
 requires-python = ">=3.10"

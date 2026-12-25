@@ -3,13 +3,18 @@ chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
 
-if not exist ".venv\Scripts\python.exe" (
-    py -3.12 -m venv .venv 2>nul || python -m venv .venv
-)
+set "PY_CMD="
+py -3.12 -c "import sys" >nul 2>nul && set "PY_CMD=py -3.12" && goto :run
+py -3.11 -c "import sys" >nul 2>nul && set "PY_CMD=py -3.11" && goto :run
+py -3.10 -c "import sys" >nul 2>nul && set "PY_CMD=py -3.10" && goto :run
+python -c "import sys" >nul 2>nul && set "PY_CMD=python" && goto :run
 
-".venv\Scripts\python.exe" -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple || ".venv\Scripts\python.exe" -m pip install -r requirements.txt
-".venv\Scripts\python.exe" -m pip install --no-deps -e . -q
+echo [ERROR] Python 3.10-3.12 not found.
+echo Please install Python 3.12 64-bit and check "Add Python to PATH".
+pause
+exit /b 1
 
-echo 正在下载 Silero VAD、Parakeet TDT 英文识别模型、llama-server (Vulkan) 与 Qwen2.5-3B 翻译模型...
-".venv\Scripts\python.exe" -m nba2k_subtitles download
+:run
+%PY_CMD% "%~dp0scripts\bootstrap.py" download
+echo.
 pause
