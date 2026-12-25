@@ -1,0 +1,579 @@
+"""Veyra-inspired transparent always-on-top click-through HUD for NBA 2K27.
+
+Features:
+- Default pure-Chinese clean broadcast pill (alpha=0.62 dark rounded card,
+  warm NBA accent bar, crisp Microsoft YaHei UI text with drop shadow)
+- Click-through by default (mouse clicks pass straight into NBA 2K27);
+  unlockable via System Tray to drag & save exact screen position
+- Built-in first-run model download progress dialog (no Ollama/LM Studio needed)
+- Settings panel for display mode (纯中文 / 中英双语), font size, opacity,
+  MyCareer player name, audio loopback device, and test subtitle preview
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+import threading
+
+from ..assets import AssetManager
+from ..audio.capture import list_audio_devices
+from ..config import AppConfig
+from ..pipeline import SubtitlePipeline
+from ..types import DisplayMode, LatencyMetrics, ProviderKind, SubtitleEvent
+from .web_overlay import WebOverlayServer
+
+
+def _apply_win32_click_through(hwnd: int, click_through: bool) -> None:
+    """Toggle Win32 WS_EX_TRANSPARENT so clicks never block NBA 2K27."""
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        import ctypes
+
+        GWL_EXSTYLE = -20
+        WS_EX_LAYERED = 0x00080000
+        WS_EX_TRANSPARENT = 0x00000020
+        user32 = ctypes.windll.user32
+        style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        if click_through:
+            style |= WS_EX_LAYERED | WS_EX_TRANSPARENT
+        else:
+            style = (style | WS_EX_LAYERED) & ~WS_EX_TRANSPARENT
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+    except Exception:
+        pass
+
+
+def run_hud_app(config: AppConfig, config_path: Path) -> int:
+    """Launch the PySide6 floating HUD, system tray, and live subtitle pipeline."""
+    from PySide6.QtCore import (
+        QEasingCurve,
+        QObject,
+        QPoint,
+        QPropertyAnimation,
+        Qt,
+        QTimer,
+        Signal,
+    )
+    from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap
+    from PySide6.QtWidgets import (
+        QApplication,
+        QCheckBox,
+        QComboBox,
+        QDialog,
+        QDialogButtonBox,
+        QDoubleSpinBox,
+        QFormLayout,
+        QFrame,
+        QGraphicsDropShadowEffect,
+        QGraphicsOpacityEffect,
+        QHBoxLayout,
+        QLabel,
+        QLineEdit,
+        QMenu,
+        QMessageBox,
+        QProgressDialog,
+        QPushButton,
+        QSpinBox,
+        QSystemTrayIcon,
+        QVBoxLayout,
+        QWidget,
+    )
+
+    class Bridge(QObject):
+        subtitle_received = Signal(object)
+        status_received = Signal(str)
+        download_progress = Signal(str, int, int)
+        download_finished = Signal(bool, str)
+
+    def _make_tray_icon() -> QIcon:
+        pm = QPixmap(64, 64)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setBrush(QColor("#F59E0B"))
+        p.setPen(Qt.NoPen)
+        p.drawEllipse(4, 4, 56, 56)
+        p.setPen(QColor("#111318"))
+        font = QFont("Microsoft YaHei UI", 22, QFont.Bold)
+        p.setFont(font)
+        p.drawText(pm.rect(), Qt.AlignCenter, "2K")
+        p.end()
+        return QIcon(pm)
+
+    class SubtitleHudWindow(QWidget):
+        """Frameless translucent subtitle card styled after Veyra GameSub."""
+
+        def __init__(self, cfg: AppConfig) -> None:
+            super().__init__(None)
+            self.cfg = cfg
+            self._drag_origin: QPoint | None = None
+            self._unlocked = not cfg.hud.click_through
+            self._has_content = False
+
+            self.setWindowTitle("NBA 2K27 实时解说字幕")
+            self.setAttribute(Qt.WA_TranslucentBackground, True)
+            self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+            self._apply_window_flags()
+
+            outer = QVBoxLayout(self)
+            outer.setContentsMargins(12, 12, 12, 12)
+
+            self.card = QFrame(self)
+            self.card.setObjectName("subtitleCard")
+            card_layout = QHBoxLayout(self.card)
+            card_layout.setContentsMargins(14, 10, 18, 10)
+            card_layout.setSpacing(12)
+
+            self.accent_bar = QFrame(self.card)
+            self.accent_bar.setFixedWidth(4)
+            card_layout.addWidget(self.accent_bar)
+
+            text_col = QVBoxLayout()
+            text_col.setContentsMargins(0, 0, 0, 0)
+            text_col.setSpacing(4)
+
+            self.primary_label = QLabel("", self.card)
+            self.primary_label.setWordWrap(True)
+            self.primary_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            shadow = QGraphicsDropShadowEffect(self.primary_label)
+            shadow.setBlurRadius(6)
+            shadow.setOffset(0, 1)
+            shadow.setColor(QColor(0, 0, 0, 220))
+            self.primary_label.setGraphicsEffect(shadow)
+            text_col.addWidget(self.primary_label)
+
+            self.secondary_label = QLabel("", self.card)
+            self.secondary_label.setWordWrap(True)
+            self.secondary_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            self.secondary_label.hide()
+            text_col.addWidget(self.secondary_label)
+
+            card_layout.addLayout(text_col, stretch=1)
+
+            self.meta_label = QLabel("", self.card)
+            self.meta_label.setAlignment(Qt.AlignRight | Qt.AlignBottom)
+            card_layout.addWidget(self.meta_label)
+
+            outer.addWidget(self.card)
+
+            self._opacity_effect = QGraphicsOpacityEffect(self.card)
+            self._opacity_effect.setOpacity(0.0)
+            self.card.setGraphicsEffect(self._opacity_effect)
+
+            self._fade_anim = QPropertyAnimation(self._opacity_effect, b"opacity", self)
+            self._fade_anim.setEasingCurve(QEasingCurve.OutCubic)
+
+            self._hide_timer = QTimer(self)
+            self._hide_timer.setSingleShot(True)
+            self._hide_timer.timeout.connect(self._fade_out)
+
+            self.apply_style()
+            self.reposition_from_config()
+
+        def _apply_window_flags(self) -> None:
+            flags = Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+            if not self._unlocked:
+                flags |= Qt.WindowTransparentForInput
+            self.setWindowFlags(flags)
+
+        def set_unlocked(self, unlocked: bool) -> None:
+            self._unlocked = unlocked
+            self.cfg.hud.click_through = not unlocked
+            self._apply_window_flags()
+            self.show()
+            _apply_win32_click_through(int(self.winId()), not unlocked)
+            if unlocked:
+                self.show_text("拖动此字幕条到合适位置，再从托盘菜单点击「锁定位置」", "", "拖动模式", 12.0)
+            else:
+                self.save_anchor_position()
+                self.show_text("字幕位置已锁定（点击穿透已开启）", "", "已锁定", 2.2)
+
+        def apply_style(self) -> None:
+            hud = self.cfg.hud
+            alpha = max(0.0, min(1.0, float(hud.background_opacity)))
+            bg_a = int(round(alpha * 255))
+            border_a = int(round(min(1.0, alpha + 0.12) * 55))
+            self.card.setStyleSheet(
+                f"QFrame#subtitleCard {{"
+                f"  background-color: rgba(15, 17, 23, {bg_a});"
+                f"  border: 1px solid rgba(255, 255, 255, {border_a});"
+                f"  border-radius: 14px;"
+                f"}}"
+            )
+            self.accent_bar.setStyleSheet(
+                f"background-color: {hud.accent_color}; border-radius: 2px;"
+            )
+            self.primary_label.setStyleSheet(
+                f"color: {hud.text_color};"
+                f"font-family: '{hud.font_family}', 'Microsoft YaHei', sans-serif;"
+                f"font-size: {hud.font_size}px;"
+                f"font-weight: 500;"
+                f"background: transparent;"
+            )
+            sec_size = max(12, int(round(hud.font_size * 0.66)))
+            self.secondary_label.setStyleSheet(
+                f"color: {hud.secondary_color};"
+                f"font-family: '{hud.font_family}', 'Segoe UI', sans-serif;"
+                f"font-size: {sec_size}px;"
+                f"background: transparent;"
+            )
+            self.meta_label.setStyleSheet(
+                "color: rgba(212, 212, 216, 175);"
+                "font-family: 'Consolas', 'Microsoft YaHei UI', monospace;"
+                "font-size: 11px;"
+                "background: transparent;"
+            )
+            self.setMaximumWidth(max(420, int(hud.max_width)))
+            self.meta_label.setVisible(hud.show_latency_badge)
+            self.adjustSize()
+
+        def reposition_from_config(self) -> None:
+            screen = QApplication.primaryScreen()
+            if screen is None:
+                return
+            geom = screen.availableGeometry()
+            self.adjustSize()
+            w = max(self.width(), 320)
+            h = max(self.height(), 64)
+            cx = geom.x() + int(geom.width() * self.cfg.hud.anchor_x)
+            cy = geom.y() + int(geom.height() * self.cfg.hud.anchor_y)
+            x = max(geom.x() + 16, min(geom.right() - w - 16, cx - w // 2))
+            y = max(geom.y() + 16, min(geom.bottom() - h - 16, cy - h // 2))
+            self.move(x, y)
+
+        def save_anchor_position(self) -> None:
+            screen = QApplication.primaryScreen()
+            if screen is None:
+                return
+            geom = screen.availableGeometry()
+            center = self.geometry().center()
+            self.cfg.hud.anchor_x = round((center.x() - geom.x()) / max(1, geom.width()), 4)
+            self.cfg.hud.anchor_y = round((center.y() - geom.y()) / max(1, geom.height()), 4)
+            self.cfg.save(config_path)
+
+        def show_event(self, event: SubtitleEvent) -> None:
+            mode = self.cfg.hud.display_mode
+            if event.is_draft and mode == DisplayMode.CHINESE_ONLY.value:
+                return
+            if mode == DisplayMode.ENGLISH_ONLY.value:
+                primary, secondary = event.original, ""
+            elif mode == DisplayMode.BILINGUAL.value:
+                primary = event.translation or event.original
+                secondary = event.original if event.translation else ""
+            else:
+                primary, secondary = event.translation, ""
+            if not primary.strip():
+                return
+
+            badge = ""
+            if self.cfg.hud.show_latency_badge:
+                if event.provider == ProviderKind.FINGERPRINT:
+                    badge = "指纹精翻"
+                elif event.metrics.cache_hit:
+                    badge = "⚡秒出"
+                elif event.metrics.total_ms > 0:
+                    badge = f"{event.metrics.total_ms / 1000.0:.1f}s"
+            self.show_text(primary, secondary, badge, event.display_seconds)
+
+        def show_text(self, primary: str, secondary: str, badge: str, duration_s: float) -> None:
+            self.primary_label.setText(primary)
+            if secondary:
+                self.secondary_label.setText(secondary)
+                self.secondary_label.show()
+            else:
+                self.secondary_label.hide()
+            self.meta_label.setText(badge)
+            self.meta_label.setVisible(bool(badge) and self.cfg.hud.show_latency_badge)
+            self.adjustSize()
+            self.reposition_from_config()
+
+            if not self.isVisible():
+                self.show()
+                _apply_win32_click_through(int(self.winId()), not self._unlocked)
+
+            self._has_content = True
+            self._fade_anim.stop()
+            self._fade_anim.setDuration(140)
+            self._fade_anim.setStartValue(self._opacity_effect.opacity())
+            self._fade_anim.setEndValue(1.0)
+            self._fade_anim.start()
+            self._hide_timer.start(int(max(1.5, duration_s) * 1000))
+
+        def _fade_out(self) -> None:
+            if self._unlocked:
+                return
+            self._has_content = False
+            self._fade_anim.stop()
+            self._fade_anim.setDuration(240)
+            self._fade_anim.setStartValue(self._opacity_effect.opacity())
+            self._fade_anim.setEndValue(0.0)
+            self._fade_anim.start()
+
+        def mousePressEvent(self, event) -> None:  # noqa: N802
+            if self._unlocked and event.button() == Qt.LeftButton:
+                self._drag_origin = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+                event.accept()
+
+        def mouseMoveEvent(self, event) -> None:  # noqa: N802
+            if self._unlocked and self._drag_origin is not None:
+                self.move(event.globalPosition().toPoint() - self._drag_origin)
+                event.accept()
+
+        def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+            if self._unlocked and self._drag_origin is not None:
+                self._drag_origin = None
+                self.save_anchor_position()
+                event.accept()
+
+    class SettingsDialog(QDialog):
+        """Compact settings dialog for display mode, MyCareer name, audio, and models."""
+
+        def __init__(self, cfg: AppConfig, hud_win: SubtitleHudWindow, pipeline: SubtitlePipeline) -> None:
+            super().__init__()
+            self.cfg = cfg
+            self.hud_win = hud_win
+            self.pipeline = pipeline
+            self.setWindowTitle("NBA 2K27 实时字幕设置")
+            self.setMinimumWidth(440)
+
+            layout = QVBoxLayout(self)
+            form = QFormLayout()
+
+            self.mode_combo = QComboBox()
+            self.mode_combo.addItem("纯中文（默认，推荐）", DisplayMode.CHINESE_ONLY.value)
+            self.mode_combo.addItem("中英双语（上中下英）", DisplayMode.BILINGUAL.value)
+            self.mode_combo.addItem("仅英文原文", DisplayMode.ENGLISH_ONLY.value)
+            idx = self.mode_combo.findData(cfg.hud.display_mode)
+            if idx >= 0:
+                self.mode_combo.setCurrentIndex(idx)
+            form.addRow("字幕模式:", self.mode_combo)
+
+            self.font_spin = QSpinBox()
+            self.font_spin.setRange(16, 56)
+            self.font_spin.setValue(cfg.hud.font_size)
+            form.addRow("字体大小 (px):", self.font_spin)
+
+            self.opacity_spin = QDoubleSpinBox()
+            self.opacity_spin.setRange(0.0, 0.95)
+            self.opacity_spin.setSingleStep(0.05)
+            self.opacity_spin.setValue(cfg.hud.background_opacity)
+            form.addRow("底板透明度:", self.opacity_spin)
+
+            self.latency_check = QCheckBox("角落显示延迟耗时 (如 0.6s)")
+            self.latency_check.setChecked(cfg.hud.show_latency_badge)
+            form.addRow("", self.latency_check)
+
+            self.mc_en_edit = QLineEdit(cfg.glossary.mycareer_name_en)
+            self.mc_zh_edit = QLineEdit(cfg.glossary.mycareer_name_zh)
+            form.addRow("MyCareer 球员英文名:", self.mc_en_edit)
+            form.addRow("MyCareer 球员中文译名:", self.mc_zh_edit)
+
+            self.device_combo = QComboBox()
+            self.device_combo.addItem("自动（默认扬声器回环）", "")
+            for dev in list_audio_devices():
+                suffix = " [默认]" if dev.is_default else ""
+                self.device_combo.addItem(f"{dev.name} ({dev.channels}ch){suffix}", dev.device_id)
+            dev_idx = self.device_combo.findData(cfg.audio.device)
+            if dev_idx >= 0:
+                self.device_combo.setCurrentIndex(dev_idx)
+            form.addRow("音频监听设备:", self.device_combo)
+
+            self.model_combo = QComboBox()
+            self.model_combo.addItem("Qwen2.5-3B Q4（推荐 5070 Ti，翻译最自然）", "qwen2.5-3b-q4")
+            self.model_combo.addItem("Qwen2.5-1.5B Q4（极速轻量，显存更小）", "qwen2.5-1.5b-q4")
+            m_idx = self.model_combo.findData(cfg.translation.model_preset)
+            if m_idx >= 0:
+                self.model_combo.setCurrentIndex(m_idx)
+            form.addRow("本地翻译模型:", self.model_combo)
+
+            layout.addLayout(form)
+
+            test_btn = QPushButton("发送一条测试字幕预览效果")
+            test_btn.clicked.connect(self._send_preview)
+            layout.addWidget(test_btn)
+
+            buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+            buttons.accepted.connect(self._apply_and_accept)
+            buttons.rejected.connect(self.reject)
+            layout.addWidget(buttons)
+
+        def _send_preview(self) -> None:
+            self.cfg.hud.display_mode = str(self.mode_combo.currentData())
+            self.cfg.hud.font_size = int(self.font_spin.value())
+            self.cfg.hud.background_opacity = float(self.opacity_spin.value())
+            self.cfg.hud.show_latency_badge = self.latency_check.isChecked()
+            self.hud_win.apply_style()
+            self.hud_win.show_event(
+                SubtitleEvent(
+                    utterance_id=0,
+                    original="Curry steps back from way downtown — BANG!",
+                    translation="库里弧顶后撤步超远三分——一箭穿心！",
+                    display_seconds=5.0,
+                    metrics=LatencyMetrics(vad_wait_ms=260, asr_ms=140, translate_ms=95, total_ms=495),
+                )
+            )
+
+        def _apply_and_accept(self) -> None:
+            self.cfg.hud.display_mode = str(self.mode_combo.currentData())
+            self.cfg.hud.font_size = int(self.font_spin.value())
+            self.cfg.hud.background_opacity = float(self.opacity_spin.value())
+            self.cfg.hud.show_latency_badge = self.latency_check.isChecked()
+            self.cfg.audio.device = str(self.device_combo.currentData())
+            self.cfg.translation.model_preset = str(self.model_combo.currentData())
+            self.pipeline.glossary.set_mycareer_name(self.mc_en_edit.text(), self.mc_zh_edit.text())
+            self.cfg.save(config_path)
+            self.hud_win.apply_style()
+            self.accept()
+
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+
+    bridge = Bridge()
+    hud = SubtitleHudWindow(config)
+    pipeline = SubtitlePipeline(config)
+    web_overlay: WebOverlayServer | None = None
+
+    if config.hud.enable_web_overlay:
+        web_overlay = WebOverlayServer(config.hud)
+        try:
+            web_overlay.start()
+            pipeline.add_subtitle_sink(web_overlay.publish)
+        except OSError:
+            web_overlay = None
+
+    bridge.subtitle_received.connect(hud.show_event)
+    pipeline.add_subtitle_sink(lambda ev: bridge.subtitle_received.emit(ev))
+
+    tray = QSystemTrayIcon(_make_tray_icon(), app)
+    tray.setToolTip("NBA 2K27 实时解说中文字幕")
+
+    menu = QMenu()
+    status_action = QAction("状态：初始化中...", menu)
+    status_action.setEnabled(False)
+    menu.addAction(status_action)
+    menu.addSeparator()
+
+    toggle_vis_action = QAction("隐藏 / 显示字幕条", menu)
+    toggle_vis_action.triggered.connect(lambda: hud.setVisible(not hud.isVisible()))
+    menu.addAction(toggle_vis_action)
+
+    drag_action = QAction("解锁拖动定位", menu)
+    drag_action.setCheckable(True)
+    drag_action.triggered.connect(lambda checked: hud.set_unlocked(checked))
+    menu.addAction(drag_action)
+
+    bilingual_action = QAction("切换中英双语显示", menu)
+    bilingual_action.setCheckable(True)
+    bilingual_action.setChecked(config.hud.display_mode == DisplayMode.BILINGUAL.value)
+
+    def _toggle_bilingual(checked: bool) -> None:
+        config.hud.display_mode = DisplayMode.BILINGUAL.value if checked else DisplayMode.CHINESE_ONLY.value
+        config.save(config_path)
+
+    bilingual_action.triggered.connect(_toggle_bilingual)
+    menu.addAction(bilingual_action)
+
+    settings_action = QAction("设置与预览...", menu)
+    settings_action.triggered.connect(lambda: SettingsDialog(config, hud, pipeline).exec())
+    menu.addAction(settings_action)
+
+    if web_overlay is not None:
+        obs_action = QAction(f"OBS 浏览器源: {web_overlay.url}", menu)
+        obs_action.setEnabled(False)
+        menu.addAction(obs_action)
+
+    menu.addSeparator()
+    quit_action = QAction("退出", menu)
+
+    def _shutdown() -> None:
+        pipeline.stop()
+        if web_overlay is not None:
+            web_overlay.stop()
+        tray.hide()
+        app.quit()
+
+    quit_action.triggered.connect(_shutdown)
+    menu.addAction(quit_action)
+
+    tray.setContextMenu(menu)
+    tray.show()
+
+    def _on_status(msg: str) -> None:
+        status_action.setText(f"状态：{msg[:48]}")
+
+    bridge.status_received.connect(_on_status)
+    pipeline.add_status_sink(lambda msg: bridge.status_received.emit(msg))
+
+    def _start_pipeline_async() -> None:
+        def _worker() -> None:
+            try:
+                pipeline.start()
+            except Exception as exc:
+                bridge.status_received.emit(f"启动失败: {exc}")
+
+        threading.Thread(target=_worker, name="pipeline-starter", daemon=True).start()
+
+    # Auto-check offline models on startup and offer one-click built-in download.
+    assets = AssetManager(config)
+    missing = assets.missing_assets()
+    if missing:
+        total_mb = sum(a.approx_mb for a in missing)
+        names = "\n".join(f"• {a.display_name}" for a in missing)
+        reply = QMessageBox.question(
+            None,
+            "首次运行：下载离线语音与翻译模型",
+            f"检测到以下内置离线模型尚未下载（约 {total_mb} MB，支持国内镜像加速）：\n\n"
+            f"{names}\n\n"
+            "是否立即自动下载？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if reply == QMessageBox.Yes:
+            progress = QProgressDialog("正在准备下载离线模型...", "取消", 0, 100)
+            progress.setWindowTitle("NBA 2K27 字幕模型下载")
+            progress.setWindowModality(Qt.ApplicationModal)
+            progress.setMinimumWidth(460)
+            progress.show()
+
+            def _on_prog(label: str, received: int, total: int) -> None:
+                if total > 0:
+                    pct = int(min(100, received * 100 // total))
+                    mb_r = received / (1024 * 1024)
+                    mb_t = total / (1024 * 1024)
+                    progress.setLabelText(f"正在下载：{label}\n{mb_r:.1f} MB / {mb_t:.1f} MB ({pct}%)")
+                    progress.setValue(pct)
+                else:
+                    mb_r = received / (1024 * 1024)
+                    progress.setLabelText(f"正在下载：{label}\n已下载 {mb_r:.1f} MB...")
+
+            def _on_done(ok: bool, err: str) -> None:
+                progress.close()
+                if ok:
+                    hud.show_text("离线模型已就绪，正在启动本地翻译引擎...", "", "启动中", 4.0)
+                    _start_pipeline_async()
+                else:
+                    QMessageBox.critical(None, "下载失败", f"模型下载失败：\n{err}")
+
+            bridge.download_progress.connect(_on_prog)
+            bridge.download_finished.connect(_on_done)
+
+            def _dl_worker() -> None:
+                try:
+                    assets.ensure_all(
+                        progress_cb=lambda lbl, r, t: bridge.download_progress.emit(lbl, r, t),
+                        status_cb=lambda m: bridge.status_received.emit(m),
+                    )
+                    bridge.download_finished.emit(True, "")
+                except Exception as exc:
+                    bridge.download_finished.emit(False, str(exc))
+
+            threading.Thread(target=_dl_worker, name="asset-downloader", daemon=True).start()
+        else:
+            hud.show_text("请先通过「Download-Models.bat」下载离线模型", "", "未就绪", 6.0)
+    else:
+        hud.show_text("正在启动 NBA 2K27 实时解说字幕...", "", "启动中", 3.5)
+        _start_pipeline_async()
+
+    return app.exec()

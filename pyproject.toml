@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nba2k-subtitles"
+version = "0.1.0"
+description = "Low-latency local offline Chinese subtitles for NBA 2K27 commentary, inspired by Veyra-NRVideo."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "GPL-3.0-only" }
+dependencies = [
+    "numpy>=1.26.0",
+    "scipy>=1.11.0",
+    "httpx>=0.27.0",
+    "sherpa-onnx>=1.10.0",
+    "PySide6>=6.7.0",
+]
+
+[project.optional-dependencies]
+windows = [
+    "PyAudioWPatch>=0.2.12.6",
+    "psutil>=6.0.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+nba2k-subtitles = "nba2k_subtitles.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

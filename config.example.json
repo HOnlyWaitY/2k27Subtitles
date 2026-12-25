@@ -1,0 +1,53 @@
+{
+  "prefer_china_mirrors": true,
+  "audio": {
+    "target_process": "NBA2K27.exe",
+    "device": "",
+    "prefer_process_loopback": true,
+    "sample_rate": 16000,
+    "center_weighted_mix": true,
+    "chunk_ms": 32
+  },
+  "asr": {
+    "model_id": "parakeet-tdt-0.6b-v2-int8",
+    "num_threads": 4,
+    "vad_threshold": 0.48,
+    "min_silence_ms": 260,
+    "min_speech_ms": 220,
+    "max_utterance_ms": 3600,
+    "split_overlap_ms": 192,
+    "noise_gate_db": -58.0,
+    "enable_draft_preview": false
+  },
+  "translation": {
+    "backend": "local_llama",
+    "model_preset": "qwen2.5-3b-q4",
+    "runtime_backend": "vulkan",
+    "gpu_layers": 99,
+    "context_size": 1024,
+    "stale_drop_ms": 2600,
+    "max_queue_size": 2,
+    "context_turns": 1,
+    "cache_size": 512
+  },
+  "glossary": {
+    "mycareer_name_en": "MP",
+    "mycareer_name_zh": "MP",
+    "active_teams": [],
+    "custom_terms": {}
+  },
+  "hud": {
+    "display_mode": "zh",
+    "font_family": "Microsoft YaHei UI",
+    "font_size": 28,
+    "background_opacity": 0.62,
+    "accent_color": "#F59E0B",
+    "anchor_x": 0.5,
+    "anchor_y": 0.84,
+    "max_width": 960,
+    "show_latency_badge": true,
+    "click_through": true,
+    "enable_web_overlay": true,
+    "web_overlay_port": 8765
+  }
+}

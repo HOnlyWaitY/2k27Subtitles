@@ -1,0 +1,349 @@
+"""Low-latency Silero VAD + sherpa-onnx Parakeet TDT 0.6B v2 ASR engine.
+
+Architecture closely follows Veyra-NRVideo's `AsrWorker.cpp` optimizations:
+- 512-sample (32 ms) Silero VAD framing at 16 kHz
+- Aggressive end-of-utterance pause threshold (260 ms) for sports commentary
+- Forced split at 3.6 s with 192 ms overlap so nonstop play-by-play never stalls
+- Bounded decode queue (drops oldest pending segment if CPU saturates)
+- Anti-hallucination filter against crowd/music-bed loops
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from pathlib import Path
+import queue
+import threading
+import time
+from typing import Callable, Protocol
+
+import numpy as np
+
+from ..config import AsrConfig
+from ..types import AudioChunk, RecognizedUtterance, StatusCallback
+
+VAD_WINDOW_SAMPLES = 512  # 32 ms at 16 kHz
+
+
+class VadDetectorProtocol(Protocol):
+    """Minimal protocol for Silero VAD (enables lightweight testing)."""
+
+    def is_speech(self, frame_512: np.ndarray) -> bool:
+        ...
+
+    def reset(self) -> None:
+        ...
+
+
+class OfflineAsrProtocol(Protocol):
+    """Minimal protocol for offline transducer recognizer (enables lightweight testing)."""
+
+    def decode(self, samples: np.ndarray, sample_rate: int) -> str:
+        ...
+
+
+def rms_dbfs(samples: np.ndarray) -> float:
+    """Compute RMS level in dBFS (returns -120.0 for silence)."""
+    if samples.size == 0:
+        return -120.0
+    mean_sq = float(np.mean(np.square(samples, dtype=np.float64)))
+    if mean_sq <= 1e-12:
+        return -120.0
+    return 10.0 * float(np.log10(mean_sq))
+
+
+def is_valid_speech_text(text: str) -> bool:
+    """Filter empty noise and repeated hallucination loops (adapted from Veyra AsrWorker)."""
+    cleaned = text.strip()
+    if not cleaned:
+        return False
+    if not any(ch.isalnum() for ch in cleaned):
+        return False
+    # Reject single non-word character artifacts like "a" or "I" alone? Allow 2+ chars.
+    alnum_count = sum(1 for ch in cleaned if ch.isalnum())
+    if alnum_count < 2:
+        return False
+    # Reject exact 3x+ repeated chunks (common on arena music beds), both char- and word-level.
+    compact = " ".join(cleaned.lower().split())
+    words = compact.split(" ")
+    w_len = len(words)
+    for k in range(1, w_len // 3 + 1):
+        if w_len % k == 0 and words[:k] * (w_len // k) == words:
+            return False
+    n = len(compact)
+    for unit_len in range(2, min(40, n // 3) + 1):
+        if n % unit_len == 0:
+            unit = compact[:unit_len]
+            if unit * (n // unit_len) == compact:
+                return False
+    return True
+
+
+class SherpaSileroVad:
+    """Wrapper over sherpa-onnx Silero VAD returning per-window speech detection."""
+
+    def __init__(self, model_path: Path, threshold: float = 0.48, sample_rate: int = 16000) -> None:
+        import sherpa_onnx
+
+        cfg = sherpa_onnx.VadModelConfig()
+        cfg.silero_vad.model = str(model_path)
+        cfg.silero_vad.threshold = float(threshold)
+        cfg.silero_vad.min_silence_duration = 0.15
+        cfg.silero_vad.min_speech_duration = 0.08
+        cfg.silero_vad.window_size = VAD_WINDOW_SAMPLES
+        cfg.sample_rate = sample_rate
+        cfg.num_threads = 1
+        cfg.provider = "cpu"
+        self._vad = sherpa_onnx.VoiceActivityDetector(cfg, buffer_size_in_seconds=15.0)
+
+    def is_speech(self, frame_512: np.ndarray) -> bool:
+        self._vad.accept_waveform(frame_512.tolist())
+        # Drain internal speech segment queue so buffer never grows unbounded.
+        while not self._vad.empty():
+            self._vad.pop()
+        return bool(self._vad.is_speech_detected())
+
+    def reset(self) -> None:
+        self._vad.reset()
+
+
+class SherpaParakeetRecognizer:
+    """Wrapper over sherpa-onnx Parakeet TDT 0.6B v2 (int8) English recognizer."""
+
+    def __init__(self, model_dir: Path, num_threads: int = 4) -> None:
+        import sherpa_onnx
+
+        encoder = model_dir / "encoder.int8.onnx"
+        decoder = model_dir / "decoder.int8.onnx"
+        joiner = model_dir / "joiner.int8.onnx"
+        tokens = model_dir / "tokens.txt"
+        for f in (encoder, decoder, joiner, tokens):
+            if not f.exists():
+                raise FileNotFoundError(f"Missing Parakeet ASR model file: {f}")
+
+        self._recognizer = sherpa_onnx.OfflineRecognizer.from_transducer(
+            encoder=str(encoder),
+            decoder=str(decoder),
+            joiner=str(joiner),
+            tokens=str(tokens),
+            num_threads=max(1, min(8, int(num_threads))),
+            sample_rate=16000,
+            feature_dim=80,
+            decoding_method="greedy_search",
+            model_type="nemo_transducer",
+            provider="cpu",
+        )
+
+    def decode(self, samples: np.ndarray, sample_rate: int = 16000) -> str:
+        stream = self._recognizer.create_stream()
+        stream.accept_waveform(sample_rate, samples.astype(np.float32, copy=False))
+        self._recognizer.decode_stream(stream)
+        return str(stream.result.text).strip()
+
+
+class VadAsrEngine:
+    """Streaming audio framer + low-latency VAD utterance cutter + background ASR worker."""
+
+    def __init__(
+        self,
+        config: AsrConfig,
+        vad: VadDetectorProtocol,
+        recognizer: OfflineAsrProtocol,
+        sample_rate: int = 16000,
+        max_pending: int = 3,
+    ) -> None:
+        self.config = config
+        self.vad = vad
+        self.recognizer = recognizer
+        self.sample_rate = sample_rate
+        self.max_pending = max(1, max_pending)
+
+        self._window_ms = VAD_WINDOW_SAMPLES * 1000.0 / float(sample_rate)
+        self._min_silence_windows = max(1, int(round(config.min_silence_ms / self._window_ms)))
+        self._min_speech_windows = max(1, int(round(config.min_speech_ms / self._window_ms)))
+        self._max_speech_windows = max(
+            self._min_speech_windows + 2,
+            int(round(config.max_utterance_ms / self._window_ms)),
+        )
+        self._overlap_windows = max(0, int(round(config.split_overlap_ms / self._window_ms)))
+        self._draft_windows = max(4, int(round(config.draft_interval_ms / self._window_ms)))
+
+        # Keep 3 pre-roll windows (~96 ms) so word-initial consonants aren't clipped.
+        self._pre_roll: deque[np.ndarray] = deque(maxlen=3)
+        self._residual = np.empty(0, dtype=np.float32)
+        self._speech_frames: list[np.ndarray] = []
+        self._in_speech = False
+        self._speech_start_ts = 0.0
+        self._silence_count = 0
+        self._windows_since_draft = 0
+        self._utterance_seq = 0
+        self._dropped_segments = 0
+
+        self._queue: queue.Queue[tuple[int, np.ndarray, float, float, float, bool] | None] = queue.Queue()
+        self._on_utterance: Callable[[RecognizedUtterance], None] | None = None
+        self._on_status: StatusCallback | None = None
+        self._worker: threading.Thread | None = None
+        self._running = False
+        self._lock = threading.Lock()
+
+    @property
+    def dropped_segments(self) -> int:
+        return self._dropped_segments
+
+    def start(
+        self,
+        on_utterance: Callable[[RecognizedUtterance], None],
+        on_status: StatusCallback | None = None,
+    ) -> None:
+        self._on_utterance = on_utterance
+        self._on_status = on_status
+        self._running = True
+        self._worker = threading.Thread(target=self._decode_loop, name="asr-decoder", daemon=True)
+        self._worker.start()
+
+    def stop(self) -> None:
+        self.flush()
+        self._running = False
+        self._queue.put(None)
+        if self._worker is not None and self._worker.is_alive():
+            self._worker.join(timeout=4.0)
+
+    def feed_chunk(self, chunk: AudioChunk) -> None:
+        """Accept an arbitrary-length 16 kHz mono float32 chunk and slice into 512-sample windows."""
+        if not self._running:
+            return
+        samples = np.asarray(chunk.samples, dtype=np.float32)
+        if samples.size == 0:
+            return
+        with self._lock:
+            buf = np.concatenate((self._residual, samples)) if self._residual.size else samples
+            offset = 0
+            total = buf.size
+            while offset + VAD_WINDOW_SAMPLES <= total:
+                frame = buf[offset : offset + VAD_WINDOW_SAMPLES]
+                offset += VAD_WINDOW_SAMPLES
+                self._process_window(frame, chunk.timestamp)
+            self._residual = buf[offset:].copy() if offset < total else np.empty(0, dtype=np.float32)
+
+    def flush(self) -> None:
+        """Commit any buffered trailing speech (useful at end of WAV replay)."""
+        with self._lock:
+            if self._in_speech and len(self._speech_frames) >= self._min_speech_windows:
+                now = time.monotonic()
+                self._commit_segment(end_ts=now, vad_wait_ms=0.0, keep_overlap=False)
+            self._reset_speech_buffer()
+
+    def _reset_speech_buffer(self) -> None:
+        self._speech_frames.clear()
+        self._in_speech = False
+        self._silence_count = 0
+        self._windows_since_draft = 0
+
+    def _process_window(self, frame: np.ndarray, ts: float) -> None:
+        loud_enough = rms_dbfs(frame) >= self.config.noise_gate_db
+        speech = self.vad.is_speech(frame) if loud_enough else False
+
+        if speech:
+            if not self._in_speech:
+                self._in_speech = True
+                self._speech_start_ts = ts
+                self._speech_frames = list(self._pre_roll)
+                self._silence_count = 0
+                self._windows_since_draft = 0
+            self._speech_frames.append(frame)
+            self._silence_count = 0
+            self._windows_since_draft += 1
+
+            # Optional early draft preview while commentator keeps talking.
+            if (
+                self.config.enable_draft_preview
+                and self._windows_since_draft >= self._draft_windows
+                and len(self._speech_frames) >= self._min_speech_windows
+            ):
+                self._windows_since_draft = 0
+                pcm = np.concatenate(self._speech_frames)
+                self._enqueue(pcm, self._speech_start_ts, ts, vad_wait_ms=0.0, is_draft=True)
+
+            # Forced split on nonstop play-by-play so latency stays bounded.
+            if len(self._speech_frames) >= self._max_speech_windows:
+                self._commit_segment(end_ts=ts, vad_wait_ms=0.0, keep_overlap=True)
+        else:
+            self._pre_roll.append(frame)
+            if self._in_speech:
+                self._speech_frames.append(frame)
+                self._silence_count += 1
+                if self._silence_count >= self._min_silence_windows:
+                    # Trim excess trailing silence (keep 2 padding windows ~64 ms).
+                    trim = max(0, self._silence_count - 2)
+                    if trim > 0 and len(self._speech_frames) > trim:
+                        self._speech_frames = self._speech_frames[:-trim]
+                    speech_window_count = len(self._speech_frames)
+                    if speech_window_count >= self._min_speech_windows:
+                        vad_wait_ms = self._silence_count * self._window_ms
+                        self._commit_segment(end_ts=ts, vad_wait_ms=vad_wait_ms, keep_overlap=False)
+                    else:
+                        self._reset_speech_buffer()
+
+    def _commit_segment(self, end_ts: float, vad_wait_ms: float, keep_overlap: bool) -> None:
+        pcm = np.concatenate(self._speech_frames)
+        start_ts = self._speech_start_ts
+        if keep_overlap and self._overlap_windows > 0:
+            self._speech_frames = self._speech_frames[-self._overlap_windows :]
+            self._speech_start_ts = end_ts
+            self._silence_count = 0
+            self._windows_since_draft = 0
+        else:
+            self._reset_speech_buffer()
+        self._enqueue(pcm, start_ts, end_ts, vad_wait_ms=vad_wait_ms, is_draft=False)
+
+    def _enqueue(
+        self,
+        pcm: np.ndarray,
+        start_ts: float,
+        end_ts: float,
+        vad_wait_ms: float,
+        is_draft: bool,
+    ) -> None:
+        # Drop oldest pending final segment if decode queue backs up (never snowball lag).
+        while self._queue.qsize() >= self.max_pending:
+            try:
+                dropped = self._queue.get_nowait()
+                if dropped is None:
+                    self._queue.put(None)
+                    return
+                self._dropped_segments += 1
+            except queue.Empty:
+                break
+        if not is_draft:
+            self._utterance_seq += 1
+        uid = self._utterance_seq
+        self._queue.put((uid, pcm, start_ts, end_ts, vad_wait_ms, is_draft))
+
+    def _decode_loop(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                break
+            uid, pcm, start_ts, end_ts, vad_wait_ms, is_draft = item
+            t0 = time.perf_counter()
+            try:
+                text = self.recognizer.decode(pcm, self.sample_rate)
+            except Exception as exc:
+                if self._on_status is not None:
+                    self._on_status(f"ASR 解码异常: {exc}")
+                continue
+            asr_ms = (time.perf_counter() - t0) * 1000.0
+            if not is_valid_speech_text(text):
+                continue
+            if self._on_utterance is not None:
+                self._on_utterance(
+                    RecognizedUtterance(
+                        utterance_id=uid,
+                        text=text,
+                        speech_start_at=start_ts,
+                        speech_end_at=end_ts,
+                        asr_ms=asr_ms,
+                        vad_wait_ms=vad_wait_ms,
+                        is_draft=is_draft,
+                    )
+                )

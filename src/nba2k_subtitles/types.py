@@ -1,0 +1,133 @@
+"""Core data types and dual-engine provider interfaces.
+
+Designed so Phase 1 (low-latency local ASR + NBA-specialized LLM translation)
+and Phase 2 (Veyra-style audfprint audio fingerprint SQLite lookup) share the
+exact same SubtitleEvent contract and HUD presenter.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from enum import Enum
+import time
+from typing import Callable
+
+
+class ProviderKind(str, Enum):
+    """Origin of a subtitle cue, used for hybrid arbitration and HUD styling."""
+
+    FINGERPRINT = "fingerprint"  # Phase 2: exact pre-translated SQLite lookup
+    LIVE_ASR = "live_asr"        # Phase 1: streaming VAD + ASR + local LLM
+    SYSTEM = "system"            # Status / diagnostic notification
+
+
+class DisplayMode(str, Enum):
+    """Subtitle rendering mode (default is Chinese-only per user preference)."""
+
+    CHINESE_ONLY = "zh"
+    BILINGUAL = "bilingual"
+    ENGLISH_ONLY = "en"
+
+
+@dataclass(frozen=True)
+class LatencyMetrics:
+    """Per-utterance timing breakdown in milliseconds."""
+
+    vad_wait_ms: float = 0.0
+    asr_ms: float = 0.0
+    translate_ms: float = 0.0
+    total_ms: float = 0.0
+    cache_hit: bool = False
+
+
+@dataclass(frozen=True)
+class SubtitleEvent:
+    """Immutable subtitle payload delivered to HUD / WebSocket / CLI sinks."""
+
+    utterance_id: int
+    original: str
+    translation: str
+    provider: ProviderKind = ProviderKind.LIVE_ASR
+    speaker: str = ""
+    is_draft: bool = False
+    created_at: float = field(default_factory=time.monotonic)
+    speech_end_at: float = field(default_factory=time.monotonic)
+    display_seconds: float = 4.5
+    metrics: LatencyMetrics = field(default_factory=LatencyMetrics)
+
+    @property
+    def has_text(self) -> bool:
+        return bool(self.translation.strip() or self.original.strip())
+
+
+@dataclass(frozen=True)
+class AudioChunk:
+    """Mono float32 PCM chunk resampled to target_sr (16 kHz for ASR)."""
+
+    samples: object  # numpy.ndarray float32 1-D
+    sample_rate: int
+    timestamp: float  # monotonic seconds at end of chunk
+
+
+@dataclass(frozen=True)
+class RecognizedUtterance:
+    """Output of VAD + ASR before translation."""
+
+    utterance_id: int
+    text: str
+    speech_start_at: float
+    speech_end_at: float
+    asr_ms: float
+    vad_wait_ms: float
+    is_draft: bool = False
+
+
+SubtitleCallback = Callable[[SubtitleEvent], None]
+StatusCallback = Callable[[str], None]
+
+
+class SubtitleProvider(ABC):
+    """Abstract provider shared by Phase 1 Live ASR and Phase 2 Fingerprint engine."""
+
+    kind: ProviderKind
+
+    @abstractmethod
+    def start(
+        self,
+        on_subtitle: SubtitleCallback,
+        on_status: StatusCallback | None = None,
+    ) -> None:
+        """Start processing audio and emitting SubtitleEvents."""
+
+    @abstractmethod
+    def stop(self) -> None:
+        """Cleanly stop background workers and release resources."""
+
+
+class HybridArbiter:
+    """Arbitrates between Phase 2 exact fingerprint cues and Phase 1 Live ASR.
+
+    When a high-confidence fingerprint lock is active, Live ASR emissions are
+    suppressed for `hold_seconds` so the user always sees the zero-latency
+    curated Chinese translation. When the fingerprint tracker loses lock (e.g.,
+    short spliced play-by-play or new season voice lines), Live ASR takes over
+    seamlessly.
+    """
+
+    def __init__(self, hold_seconds: float = 2.5) -> None:
+        self.hold_seconds = hold_seconds
+        self._fingerprint_until: float = 0.0
+
+    def accept(self, event: SubtitleEvent, now: float | None = None) -> bool:
+        ts = time.monotonic() if now is None else now
+        if event.provider == ProviderKind.FINGERPRINT:
+            self._fingerprint_until = max(self._fingerprint_until, ts + self.hold_seconds)
+            return True
+        if event.provider == ProviderKind.SYSTEM:
+            return True
+        # LIVE_ASR: allow only when fingerprint engine does not hold lock.
+        return ts >= self._fingerprint_until
+
+    def reset(self) -> None:
+        self._fingerprint_until = 0.0

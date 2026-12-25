@@ -1,0 +1,322 @@
+"""Low-latency NBA commentary translator with catchphrase bypass, LRU cache, and stale-drop queue."""
+
+from __future__ import annotations
+
+from collections import OrderedDict, deque
+import re
+import threading
+import time
+from typing import Callable, Protocol
+
+import httpx
+
+from ..config import TranslationConfig
+from ..glossary import NbaGlossary, normalize_phrase
+from ..types import (
+    LatencyMetrics,
+    ProviderKind,
+    RecognizedUtterance,
+    StatusCallback,
+    SubtitleCallback,
+    SubtitleEvent,
+)
+
+_PREFIX_RE = re.compile(r"^(?:译文|中文|翻译|字幕)\s*[:：]\s*")
+
+SYSTEM_PROMPT = (
+    "你是NBA 2K专业中文篮球解说字幕翻译。"
+    "将英文解说译为简洁、地道、有临场感的简体中文解说词。"
+    "只输出中文译文，不要解释、不要加引号、不要复述英文。"
+)
+
+
+def estimate_display_seconds(text: str) -> float:
+    """Compute natural reading time for a Chinese broadcast subtitle line."""
+    chars = len(text.strip())
+    return max(2.4, min(6.5, 2.0 + chars / 7.5))
+
+
+def clean_translation_output(raw: str) -> str:
+    """Strip accidental quotes, prefixes, or extra blank lines from small LLM outputs."""
+    text = raw.strip()
+    if not text:
+        return ""
+    # Take first non-empty line to guard against models appending explanations.
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    text = _PREFIX_RE.sub("", lines[0]).strip()
+    if len(text) >= 2 and (
+        (text[0] == '"' and text[-1] == '"')
+        or (text[0] == "“" and text[-1] == "”")
+        or (text[0] == "'" and text[-1] == "'")
+    ):
+        text = text[1:-1].strip()
+    return text
+
+
+class TextTranslatorProtocol(Protocol):
+    """Protocol implemented by NbaTranslator (allows fast deterministic mocking in tests)."""
+
+    def translate(self, english_text: str) -> tuple[str, float, bool]:
+        """Return (chinese_text, translate_ms, cache_hit)."""
+        ...
+
+    def close(self) -> None:
+        ...
+
+
+class NbaTranslator:
+    """OpenAI-compatible client tailored for local llama-server NBA commentary translation."""
+
+    def __init__(
+        self,
+        base_url: str,
+        config: TranslationConfig,
+        glossary: NbaGlossary,
+        client: httpx.Client | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.config = config
+        self.glossary = glossary
+        self._owns_client = client is None
+        self._client = client or httpx.Client(
+            timeout=httpx.Timeout(config.timeout_s, connect=2.0),
+            limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
+        )
+        self._cache: OrderedDict[str, str] = OrderedDict()
+        self._recent_zh: deque[str] = deque(maxlen=max(1, config.context_turns))
+        self._lock = threading.Lock()
+
+    def _cache_get(self, key: str) -> str | None:
+        with self._lock:
+            val = self._cache.get(key)
+            if val is not None:
+                self._cache.move_to_end(key)
+            return val
+
+    def _cache_put(self, key: str, value: str) -> None:
+        if self.config.cache_size <= 0 or not key or not value:
+            return
+        with self._lock:
+            self._cache[key] = value
+            self._cache.move_to_end(key)
+            while len(self._cache) > self.config.cache_size:
+                self._cache.popitem(last=False)
+
+    def build_messages(self, english_text: str) -> list[dict[str, str]]:
+        """Construct minimal-token messages with dynamic NBA glossary hints."""
+        sys_parts = [SYSTEM_PROMPT]
+        hints = self.glossary.format_prompt_hints(english_text, limit=8)
+        if hints:
+            sys_parts.append(f"专有名词参考：{hints}")
+        if self.config.context_turns > 0 and self._recent_zh:
+            prev = " / ".join(self._recent_zh)
+            sys_parts.append(f"前文参考（勿重复翻译）：{prev}")
+        return [
+            {"role": "system", "content": "\n".join(sys_parts)},
+            {"role": "user", "content": english_text},
+        ]
+
+    def translate(self, english_text: str) -> tuple[str, float, bool]:
+        """Translate an English NBA commentary utterance to Chinese.
+
+        Returns `(chinese_text, elapsed_ms, cache_hit)`.
+        """
+        t0 = time.perf_counter()
+        corrected = self.glossary.correct_asr_text(english_text)
+        if not corrected:
+            return "", 0.0, True
+
+        # 1. Zero-latency instant catchphrase bypass ("Bang!", "And one!", etc.).
+        instant = self.glossary.lookup_catchphrase(corrected)
+        if instant is not None:
+            if self.config.context_turns > 0:
+                self._recent_zh.append(instant)
+            return instant, (time.perf_counter() - t0) * 1000.0, True
+
+        # 2. LRU translation cache for repeated 2K lines.
+        cache_key = normalize_phrase(corrected)
+        cached = self._cache_get(cache_key)
+        if cached is not None:
+            if self.config.context_turns > 0:
+                self._recent_zh.append(cached)
+            return cached, (time.perf_counter() - t0) * 1000.0, True
+
+        # 3. Query local llama-server (or external OpenAI-compatible API).
+        payload = {
+            "model": self.config.api_model if self.config.backend == "openai_compatible" else "local",
+            "messages": self.build_messages(corrected),
+            "temperature": 0.1,
+            "top_p": 0.9,
+            "max_tokens": 96,
+            "stream": False,
+        }
+        headers = {"Content-Type": "application/json"}
+        if self.config.api_key:
+            headers["Authorization"] = f"Bearer {self.config.api_key}"
+
+        resp = self._client.post(f"{self.base_url}/chat/completions", json=payload, headers=headers)
+        resp.raise_for_status()
+        data = resp.json()
+        raw_content = data["choices"][0]["message"]["content"]
+        zh = clean_translation_output(str(raw_content))
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        if zh:
+            self._cache_put(cache_key, zh)
+            if self.config.context_turns > 0:
+                self._recent_zh.append(zh)
+        return zh, elapsed_ms, False
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+
+class TranslationWorker:
+    """Asynchronous translator with Veyra-inspired stale-drop queue protection.
+
+    Guarantees subtitles NEVER snowball behind live play: if the queue fills or
+    an utterance ages beyond `stale_drop_ms`, outdated lines are discarded in
+    favor of the freshest commentary.
+    """
+
+    def __init__(
+        self,
+        translator: TextTranslatorProtocol,
+        glossary: NbaGlossary,
+        config: TranslationConfig,
+    ) -> None:
+        self.translator = translator
+        self.glossary = glossary
+        self.config = config
+        self._cond = threading.Condition()
+        self._queue: deque[RecognizedUtterance] = deque()
+        self._running = False
+        self._thread: threading.Thread | None = None
+        self._on_subtitle: SubtitleCallback | None = None
+        self._on_status: StatusCallback | None = None
+        self.dropped_stale = 0
+        self.dropped_overflow = 0
+        self.translated_count = 0
+
+    def start(
+        self,
+        on_subtitle: SubtitleCallback,
+        on_status: StatusCallback | None = None,
+    ) -> None:
+        self._on_subtitle = on_subtitle
+        self._on_status = on_status
+        self._running = True
+        self._thread = threading.Thread(target=self._run, name="nba-translator", daemon=True)
+        self._thread.start()
+
+    def submit(self, utterance: RecognizedUtterance) -> None:
+        """Enqueue a recognized utterance; evict oldest if queue exceeds `max_queue_size`."""
+        corrected = self.glossary.correct_asr_text(utterance.text)
+        if not corrected:
+            return
+        if utterance.is_draft:
+            # Draft previews bypass LLM and emit immediately if caller displays them.
+            if self._on_subtitle is not None:
+                self._on_subtitle(
+                    SubtitleEvent(
+                        utterance_id=utterance.utterance_id,
+                        original=corrected,
+                        translation="",
+                        provider=ProviderKind.LIVE_ASR,
+                        is_draft=True,
+                        speech_end_at=utterance.speech_end_at,
+                        display_seconds=2.0,
+                        metrics=LatencyMetrics(
+                            vad_wait_ms=utterance.vad_wait_ms,
+                            asr_ms=utterance.asr_ms,
+                            total_ms=utterance.vad_wait_ms + utterance.asr_ms,
+                        ),
+                    )
+                )
+            return
+
+        if self.config.stale_drop_ms > 0:
+            age_ms = (time.monotonic() - utterance.speech_end_at) * 1000.0
+            if age_ms > self.config.stale_drop_ms:
+                self.dropped_stale += 1
+                return
+
+        updated = RecognizedUtterance(
+            utterance_id=utterance.utterance_id,
+            text=corrected,
+            speech_start_at=utterance.speech_start_at,
+            speech_end_at=utterance.speech_end_at,
+            asr_ms=utterance.asr_ms,
+            vad_wait_ms=utterance.vad_wait_ms,
+            is_draft=False,
+        )
+        max_q = max(1, int(self.config.max_queue_size))
+        with self._cond:
+            while len(self._queue) >= max_q:
+                self._queue.popleft()
+                self.dropped_overflow += 1
+            self._queue.append(updated)
+            self._cond.notify()
+
+    def stop(self, drain: bool = False) -> None:
+        with self._cond:
+            if not drain:
+                self._queue.clear()
+            self._running = False
+            self._cond.notify_all()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=5.0)
+        self.translator.close()
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while not self._queue and self._running:
+                    self._cond.wait(timeout=0.2)
+                if not self._queue and not self._running:
+                    break
+                item = self._queue.popleft()
+
+            now = time.monotonic()
+            age_ms = (now - item.speech_end_at) * 1000.0
+            if self.config.stale_drop_ms > 0 and age_ms > self.config.stale_drop_ms:
+                self.dropped_stale += 1
+                continue
+
+            try:
+                zh, translate_ms, cache_hit = self.translator.translate(item.text)
+            except Exception as exc:
+                if self._on_status is not None:
+                    self._on_status(f"翻译请求失败: {exc}")
+                continue
+
+            if not zh:
+                continue
+            finished = time.monotonic()
+            total_ms = max(
+                item.vad_wait_ms + item.asr_ms + translate_ms,
+                (finished - item.speech_end_at) * 1000.0 + item.vad_wait_ms,
+            )
+            self.translated_count += 1
+            event = SubtitleEvent(
+                utterance_id=item.utterance_id,
+                original=item.text,
+                translation=zh,
+                provider=ProviderKind.LIVE_ASR,
+                is_draft=False,
+                created_at=finished,
+                speech_end_at=item.speech_end_at,
+                display_seconds=estimate_display_seconds(zh),
+                metrics=LatencyMetrics(
+                    vad_wait_ms=round(item.vad_wait_ms, 1),
+                    asr_ms=round(item.asr_ms, 1),
+                    translate_ms=round(translate_ms, 1),
+                    total_ms=round(total_ms, 1),
+                    cache_hit=cache_hit,
+                ),
+            )
+            if self._on_subtitle is not None:
+                self._on_subtitle(event)

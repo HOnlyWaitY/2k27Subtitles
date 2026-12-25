@@ -1,0 +1,371 @@
+"""Built-in offline model & runtime asset manager with China mirror fallback.
+
+Downloads and verifies:
+1. Silero VAD (`silero_vad.onnx`)
+2. sherpa-onnx Parakeet TDT 0.6B v2 int8 (English ASR)
+3. llama.cpp `llama-server` Windows binary (Vulkan default for RTX 5070 Ti; CUDA12/CPU options)
+4. Local translation GGUF model (`Qwen2.5-3B-Instruct-Q4_K_M` default for 5070 Ti; `Qwen2.5-1.5B` light option)
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import shutil
+import sys
+import tarfile
+from typing import Callable
+import zipfile
+
+import httpx
+
+from .config import AppConfig
+
+ProgressCallback = Callable[[str, int, int], None]
+
+LLAMA_CPP_TAG = "b13708"
+
+
+@dataclass(frozen=True)
+class AssetSpec:
+    """Declarative downloadable asset with ordered direct + China mirror URLs."""
+
+    asset_id: str
+    display_name: str
+    relative_target: str
+    required_files: tuple[str, ...]
+    urls_global: tuple[str, ...]
+    urls_china: tuple[str, ...]
+    archive_format: str = ""  # "", "zip", "tar.bz2"
+    strip_prefix: str = ""
+    approx_mb: int = 0
+
+    def ordered_urls(self, prefer_china: bool = True) -> tuple[str, ...]:
+        if prefer_china:
+            return self.urls_china + self.urls_global
+        return self.urls_global + self.urls_china
+
+
+SILERO_VAD_ASSET = AssetSpec(
+    asset_id="silero-vad",
+    display_name="Silero VAD 语音活动检测 (~2 MB)",
+    relative_target="asr/silero_vad.onnx",
+    required_files=("asr/silero_vad.onnx",),
+    urls_global=(
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+        "https://raw.githubusercontent.com/snakers4/silero-vad/5cd2ba54db059f961e7545d4f211b44f005a6dfb/files/silero_vad.onnx",
+    ),
+    urls_china=(
+        "https://cdn.jsdelivr.net/gh/snakers4/silero-vad@5cd2ba54db059f961e7545d4f211b44f005a6dfb/files/silero_vad.onnx",
+        "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+    ),
+    approx_mb=2,
+)
+
+PARAKEET_ASR_ASSET = AssetSpec(
+    asset_id="parakeet-tdt-0.6b-v2-int8",
+    display_name="Parakeet TDT 0.6B v2 英文语音识别模型 (~460 MB)",
+    relative_target="asr/parakeet-tdt-0.6b-v2-int8",
+    required_files=(
+        "asr/parakeet-tdt-0.6b-v2-int8/encoder.int8.onnx",
+        "asr/parakeet-tdt-0.6b-v2-int8/decoder.int8.onnx",
+        "asr/parakeet-tdt-0.6b-v2-int8/joiner.int8.onnx",
+        "asr/parakeet-tdt-0.6b-v2-int8/tokens.txt",
+    ),
+    urls_global=(
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2",
+    ),
+    urls_china=(
+        "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2",
+    ),
+    archive_format="tar.bz2",
+    strip_prefix="sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/",
+    approx_mb=460,
+)
+
+LLAMA_RUNTIMES: dict[str, AssetSpec] = {
+    "vulkan": AssetSpec(
+        asset_id="llama-server-vulkan",
+        display_name=f"llama.cpp {LLAMA_CPP_TAG} Vulkan GPU 推理引擎 (~38 MB)",
+        relative_target="runtime/llama-vulkan",
+        required_files=("runtime/llama-vulkan/llama-server.exe",),
+        urls_global=(
+            f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_TAG}/llama-{LLAMA_CPP_TAG}-bin-win-vulkan-x64.zip",
+        ),
+        urls_china=(
+            f"https://gh-proxy.com/https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_TAG}/llama-{LLAMA_CPP_TAG}-bin-win-vulkan-x64.zip",
+        ),
+        archive_format="zip",
+        approx_mb=38,
+    ),
+    "cuda12": AssetSpec(
+        asset_id="llama-server-cuda12",
+        display_name=f"llama.cpp {LLAMA_CPP_TAG} CUDA 12.4 GPU 推理引擎 (~60 MB)",
+        relative_target="runtime/llama-cuda12",
+        required_files=("runtime/llama-cuda12/llama-server.exe",),
+        urls_global=(
+            f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_TAG}/llama-{LLAMA_CPP_TAG}-bin-win-cuda-12.4-x64.zip",
+        ),
+        urls_china=(
+            f"https://gh-proxy.com/https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_TAG}/llama-{LLAMA_CPP_TAG}-bin-win-cuda-12.4-x64.zip",
+        ),
+        archive_format="zip",
+        approx_mb=60,
+    ),
+    "cpu": AssetSpec(
+        asset_id="llama-server-cpu",
+        display_name=f"llama.cpp {LLAMA_CPP_TAG} CPU 推理引擎 (~25 MB)",
+        relative_target="runtime/llama-cpu",
+        required_files=("runtime/llama-cpu/llama-server.exe",),
+        urls_global=(
+            f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_TAG}/llama-{LLAMA_CPP_TAG}-bin-win-cpu-x64.zip",
+        ),
+        urls_china=(
+            f"https://gh-proxy.com/https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_TAG}/llama-{LLAMA_CPP_TAG}-bin-win-cpu-x64.zip",
+        ),
+        archive_format="zip",
+        approx_mb=25,
+    ),
+}
+
+LLAMA_CUDA12_RUNTIME_DLLS = AssetSpec(
+    asset_id="llama-cudart-12.4",
+    display_name=f"llama.cpp {LLAMA_CPP_TAG} CUDA 12.4 运行库 DLL (~190 MB)",
+    relative_target="runtime/llama-cuda12",
+    required_files=("runtime/llama-cuda12/cublas64_12.dll",),
+    urls_global=(
+        f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_TAG}/cudart-llama-bin-win-cuda-12.4-x64.zip",
+    ),
+    urls_china=(
+        f"https://gh-proxy.com/https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_TAG}/cudart-llama-bin-win-cuda-12.4-x64.zip",
+    ),
+    archive_format="zip",
+    approx_mb=190,
+)
+
+TRANSLATION_MODELS: dict[str, AssetSpec] = {
+    "qwen2.5-3b-q4": AssetSpec(
+        asset_id="qwen2.5-3b-q4",
+        display_name="Qwen2.5-3B-Instruct Q4_K_M 本地翻译模型 (~1.95 GB，推荐 5070 Ti)",
+        relative_target="llm/qwen2.5-3b-instruct-q4_k_m.gguf",
+        required_files=("llm/qwen2.5-3b-instruct-q4_k_m.gguf",),
+        urls_global=(
+            "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
+        ),
+        urls_china=(
+            "https://modelscope.cn/models/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/master/qwen2.5-3b-instruct-q4_k_m.gguf",
+            "https://hf-mirror.com/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
+        ),
+        approx_mb=1950,
+    ),
+    "qwen2.5-1.5b-q4": AssetSpec(
+        asset_id="qwen2.5-1.5b-q4",
+        display_name="Qwen2.5-1.5B-Instruct Q4_K_M 轻量翻译模型 (~1.05 GB，极速省显存)",
+        relative_target="llm/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        required_files=("llm/qwen2.5-1.5b-instruct-q4_k_m.gguf",),
+        urls_global=(
+            "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/91cad51170dc346986eccefdc2dd33a9da36ead9/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        ),
+        urls_china=(
+            "https://modelscope.cn/models/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/e8b19c78f775ccbcf6df15ceace6bb5276f09765/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+            "https://hf-mirror.com/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/91cad51170dc346986eccefdc2dd33a9da36ead9/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        ),
+        approx_mb=1050,
+    ),
+}
+
+
+@dataclass(frozen=True)
+class ResolvedAssetPaths:
+    """Resolved on-disk paths for all runtime components."""
+
+    vad_model: Path
+    parakeet_dir: Path
+    llama_server_exe: Path | None
+    llm_model_gguf: Path | None
+
+
+class AssetManager:
+    """Checks, downloads, and extracts all offline models into `config.data_dir`."""
+
+    def __init__(self, config: AppConfig) -> None:
+        self.config = config
+        self.root = config.resolved_data_dir()
+
+    def required_assets(self, include_windows_runtime: bool | None = None) -> list[AssetSpec]:
+        specs: list[AssetSpec] = [SILERO_VAD_ASSET, PARAKEET_ASR_ASSET]
+        if self.config.translation.backend == "local_llama":
+            want_win = (sys.platform == "win32") if include_windows_runtime is None else include_windows_runtime
+            if want_win:
+                rt_key = self.config.translation.runtime_backend
+                if rt_key not in LLAMA_RUNTIMES:
+                    raise ValueError(f"Unsupported llama runtime_backend: {rt_key}")
+                specs.append(LLAMA_RUNTIMES[rt_key])
+                if rt_key == "cuda12":
+                    specs.append(LLAMA_CUDA12_RUNTIME_DLLS)
+            preset = self.config.translation.model_preset
+            if preset not in TRANSLATION_MODELS:
+                raise ValueError(f"Unsupported translation model_preset: {preset}")
+            specs.append(TRANSLATION_MODELS[preset])
+        return specs
+
+    def is_asset_installed(self, spec: AssetSpec) -> bool:
+        return all((self.root / rel).is_file() and (self.root / rel).stat().st_size > 0 for rel in spec.required_files)
+
+    def missing_assets(self, include_windows_runtime: bool | None = None) -> list[AssetSpec]:
+        return [s for s in self.required_assets(include_windows_runtime) if not self.is_asset_installed(s)]
+
+    def is_ready(self) -> bool:
+        return len(self.missing_assets()) == 0
+
+    def resolve_paths(self) -> ResolvedAssetPaths:
+        vad_path = self.root / SILERO_VAD_ASSET.relative_target
+        parakeet_dir = self.root / PARAKEET_ASR_ASSET.relative_target
+
+        llama_exe: Path | None = None
+        llm_gguf: Path | None = None
+        if self.config.translation.backend == "local_llama":
+            rt_key = self.config.translation.runtime_backend
+            if sys.platform == "win32":
+                llama_exe = self.root / LLAMA_RUNTIMES[rt_key].relative_target / "llama-server.exe"
+            else:
+                # Allow pre-installed `llama-server` on PATH on Linux/macOS.
+                found = shutil.which("llama-server")
+                llama_exe = Path(found) if found else None
+            preset = self.config.translation.model_preset
+            llm_gguf = self.root / TRANSLATION_MODELS[preset].relative_target
+
+        return ResolvedAssetPaths(
+            vad_model=vad_path,
+            parakeet_dir=parakeet_dir,
+            llama_server_exe=llama_exe,
+            llm_model_gguf=llm_gguf,
+        )
+
+    def ensure_all(
+        self,
+        progress_cb: ProgressCallback | None = None,
+        status_cb: Callable[[str], None] | None = None,
+    ) -> ResolvedAssetPaths:
+        self.root.mkdir(parents=True, exist_ok=True)
+        for spec in self.missing_assets():
+            self.download_asset(spec, progress_cb=progress_cb, status_cb=status_cb)
+        return self.resolve_paths()
+
+    def download_asset(
+        self,
+        spec: AssetSpec,
+        progress_cb: ProgressCallback | None = None,
+        status_cb: Callable[[str], None] | None = None,
+    ) -> None:
+        urls = spec.ordered_urls(prefer_china=self.config.prefer_china_mirrors)
+        downloads_dir = self.root / "_downloads"
+        downloads_dir.mkdir(parents=True, exist_ok=True)
+        ext = f".{spec.archive_format}" if spec.archive_format else Path(spec.relative_target).suffix
+        part_path = downloads_dir / f"{spec.asset_id}{ext}.part"
+
+        last_err: Exception | None = None
+        for idx, url in enumerate(urls, start=1):
+            if status_cb:
+                status_cb(f"正在下载 {spec.display_name}（源 {idx}/{len(urls)}）...")
+            try:
+                self._download_with_resume(url, part_path, spec.display_name, progress_cb)
+                if spec.archive_format:
+                    target_dir = self.root / spec.relative_target
+                    if status_cb:
+                        status_cb(f"正在解压 {spec.display_name}...")
+                    self._extract_archive(part_path, target_dir, spec.archive_format, spec.strip_prefix)
+                    part_path.unlink(missing_ok=True)
+                else:
+                    dest = self.root / spec.relative_target
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(part_path), str(dest))
+                if not self.is_asset_installed(spec):
+                    raise RuntimeError(f"Asset verification failed after install: {spec.asset_id}")
+                return
+            except Exception as exc:
+                last_err = exc
+                if status_cb:
+                    status_cb(f"源 {idx} 下载失败 ({exc})，尝试切换下一个镜像...")
+                continue
+
+        raise RuntimeError(f"无法下载 {spec.display_name}，所有镜像均失败。最后错误: {last_err}")
+
+    @staticmethod
+    def _download_with_resume(
+        url: str,
+        dest: Path,
+        label: str,
+        progress_cb: ProgressCallback | None = None,
+    ) -> None:
+        existing = dest.stat().st_size if dest.exists() else 0
+        headers = {"User-Agent": "NBA2K27Subtitles/0.1"}
+        if existing > 0:
+            headers["Range"] = f"bytes={existing}-"
+
+        with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30.0, read=60.0)) as client:
+            with client.stream("GET", url, headers=headers) as resp:
+                if resp.status_code == 416:
+                    # Already complete.
+                    return
+                if resp.status_code not in (200, 206):
+                    raise RuntimeError(f"HTTP {resp.status_code}")
+
+                mode = "ab" if resp.status_code == 206 and existing > 0 else "wb"
+                received = existing if mode == "ab" else 0
+                content_len = int(resp.headers.get("content-length") or 0)
+                total = (received + content_len) if content_len > 0 else 0
+
+                with dest.open(mode) as fh:
+                    for chunk in resp.iter_bytes(chunk_size=1024 * 256):
+                        if not chunk:
+                            continue
+                        fh.write(chunk)
+                        received += len(chunk)
+                        if progress_cb is not None:
+                            progress_cb(label, received, total)
+
+    @staticmethod
+    def _extract_archive(archive_path: Path, target_dir: Path, fmt: str, strip_prefix: str = "") -> None:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        resolved_target = target_dir.resolve()
+
+        def _safe_dest(member_name: str) -> Path | None:
+            rel = member_name.replace("\\", "/")
+            if strip_prefix and rel.startswith(strip_prefix):
+                rel = rel[len(strip_prefix) :]
+            rel = rel.lstrip("/")
+            if not rel or rel.endswith("/"):
+                return None
+            out = (resolved_target / rel).resolve()
+            if resolved_target not in out.parents and out != resolved_target:
+                raise RuntimeError(f"Unsafe archive entry path: {member_name}")
+            return out
+
+        if fmt == "zip":
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    out = _safe_dest(info.filename)
+                    if out is None:
+                        continue
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(info, "r") as src, out.open("wb") as dst:
+                        shutil.copyfileobj(src, dst)
+        elif fmt == "tar.bz2":
+            with tarfile.open(archive_path, "r:bz2") as tf:
+                for member in tf.getmembers():
+                    if not member.isfile():
+                        continue
+                    out = _safe_dest(member.name)
+                    if out is None:
+                        continue
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    src = tf.extractfile(member)
+                    if src is None:
+                        continue
+                    with src, out.open("wb") as dst:
+                        shutil.copyfileobj(src, dst)
+        else:
+            raise ValueError(f"Unsupported archive format: {fmt}")

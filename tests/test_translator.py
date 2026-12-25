@@ -1,0 +1,95 @@
+"""Tests for NbaTranslator catchphrase bypass, LRU cache, HTTP client, and stale-drop queue."""
+
+import threading
+import time
+
+import httpx
+
+from nba2k_subtitles.config import AppConfig, TranslationConfig
+from nba2k_subtitles.glossary import NbaGlossary
+from nba2k_subtitles.translate.translator import (
+    NbaTranslator,
+    TranslationWorker,
+    clean_translation_output,
+)
+from nba2k_subtitles.types import RecognizedUtterance, SubtitleEvent
+
+
+def test_clean_translation_output_strips_quotes_and_prefixes():
+    assert clean_translation_output('译文：“库里超远三分命中！”') == "库里超远三分命中！"
+    assert clean_translation_output('"詹姆斯战斧劈扣！"\n解释：这是一记扣篮') == "詹姆斯战斧劈扣！"
+
+
+def test_translator_catchphrase_and_lru_cache():
+    cfg = AppConfig()
+    glossary = NbaGlossary(cfg.resolved_glossary_path(), cfg.glossary)
+    calls = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.read().decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "詹姆斯快攻战斧劈扣！"}}]},
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    translator = NbaTranslator("http://127.0.0.1:9999/v1", cfg.translation, glossary, client=client)
+
+    # Catchphrase hits without calling LLM.
+    zh, _, hit = translator.translate("BANG!")
+    assert zh == "有了！一箭穿心！"
+    assert hit is True
+    assert len(calls) == 0
+
+    # First novel sentence hits LLM and injects matched glossary hints.
+    zh1, _, hit1 = translator.translate("LeBron with the fast break tomahawk!")
+    assert zh1 == "詹姆斯快攻战斧劈扣！"
+    assert hit1 is False
+    assert len(calls) == 1
+    assert "LeBron=詹姆斯" in calls[0]
+    assert "fast break=快攻" in calls[0]
+
+    # Repeated line hits LRU cache (zero extra LLM calls).
+    zh2, _, hit2 = translator.translate("LeBron with the fast break tomahawk!")
+    assert zh2 == "詹姆斯快攻战斧劈扣！"
+    assert hit2 is True
+    assert len(calls) == 1
+    client.close()
+
+
+def test_stale_drop_and_queue_eviction_prevent_lag_snowball():
+    cfg = AppConfig()
+    glossary = NbaGlossary(cfg.resolved_glossary_path(), cfg.glossary)
+    tcfg = TranslationConfig(stale_drop_ms=120, max_queue_size=1)
+
+    class SlowTranslator:
+        def translate(self, english_text: str):
+            time.sleep(0.05)
+            return f"译:{english_text}", 50.0, False
+
+        def close(self):
+            return None
+
+    received: list[SubtitleEvent] = []
+    done = threading.Event()
+    worker = TranslationWorker(SlowTranslator(), glossary, tcfg)
+
+    def _on_sub(ev: SubtitleEvent) -> None:
+        received.append(ev)
+        if ev.utterance_id == 99:
+            done.set()
+
+    worker.start(on_subtitle=_on_sub)
+    try:
+        # Already stale utterance (>120 ms old) must be dropped immediately.
+        old_ts = time.monotonic() - 1.0
+        worker.submit(RecognizedUtterance(1, "Old play", old_ts, old_ts, 50.0, 200.0))
+        # Fresh utterance must succeed.
+        now = time.monotonic()
+        worker.submit(RecognizedUtterance(99, "Curry drains it", now, now, 50.0, 200.0))
+        assert done.wait(timeout=2.0)
+    finally:
+        worker.stop()
+
+    assert worker.dropped_stale >= 1
+    assert [e.utterance_id for e in received] == [99]
