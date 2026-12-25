@@ -38,10 +38,25 @@ _EN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
 _ALLOWED_EN_ACRONYMS = frozenset(
     {"MP", "NBA", "MVP", "DPOY", "FMVP", "SGA", "OKC", "KD", "AD", "PJ", "TJ", "JR", "JJ", "CJ", "DJ", "TNT", "ESPN", "LOGO"}
 )
+_PROMPT_LEAK_MARKERS = (
+    "请把整句",
+    "不要留英文",
+    "仅输出最终",
+    "只输出最终",
+    "译成纯简体中文",
+    "上面译文夹杂了英文",
+)
 
 
 def _has_chinese(text: str) -> bool:
     return bool(_CJK_RE.search(text))
+
+
+def has_prompt_leak(text: str) -> bool:
+    """Return True if a small LLM accidentally echoed translation instructions."""
+    if not text:
+        return False
+    return any(marker in text for marker in _PROMPT_LEAK_MARKERS)
 
 
 def has_english_leak(text: str) -> bool:
@@ -148,18 +163,30 @@ class NbaTranslator:
         if self.config.context_turns > 0 and self._recent_en:
             user_parts.append(f"[上句:{self._recent_en[-1]}]")
         if force_chinese:
-            user_parts.append("请把整句完全译成纯简体中文，不要留英文单词：")
+            user_parts.append("[纯中文]")
         user_parts.append(english_text)
         return [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": " ".join(user_parts)},
         ]
 
-    def _query_llm(self, messages: list[dict[str, str]]) -> str:
+    def build_rewrite_messages(self, english_text: str, leaky_draft: str) -> list[dict[str, str]]:
+        """Two-turn self-correction prompt asking the model to replace leaked English words."""
+        base = self.build_messages(english_text, force_chinese=False)
+        base.append({"role": "assistant", "content": leaky_draft})
+        base.append(
+            {
+                "role": "user",
+                "content": "请把上面译文中夹杂的英文词全部改写为自然简体中文，不要留英文，只输出最终单行中文。",
+            }
+        )
+        return base
+
+    def _query_llm(self, messages: list[dict[str, str]], *, temperature: float = 0.1) -> str:
         payload = {
             "model": self.config.api_model if self.config.backend == "openai_compatible" else "local",
             "messages": messages,
-            "temperature": 0.1,
+            "temperature": temperature,
             "top_p": 0.9,
             "max_tokens": 52,
             "stop": ["\n"],
@@ -181,12 +208,20 @@ class NbaTranslator:
         if not corrected:
             return "", 0.0, True
 
-        # 1. Zero-latency instant catchphrase bypass ("Bang!", "And one!", etc.).
+        # 1. Zero-latency instant catchphrase bypass ("Bang!", "Two shots.", "First team foul.", etc.).
         instant = self.glossary.lookup_catchphrase(corrected)
         if instant is not None:
             if self.config.context_turns > 0:
                 self._recent_en.append(corrected)
             return instant, (time.perf_counter() - t0) * 1000.0, True
+
+        # 1b. Zero-latency exact player/team/entity bypass ("MP", "LeBron James", "Cleveland Cavaliers", etc.)
+        # Prevents LLM hallucinations and prompt echoes on bare PA/DJ player announcements.
+        entity = self.glossary.lookup_exact_entity(corrected)
+        if entity is not None:
+            if self.config.context_turns > 0:
+                self._recent_en.append(corrected)
+            return entity, (time.perf_counter() - t0) * 1000.0, True
 
         # 2. LRU translation cache for repeated 2K lines.
         cache_key = normalize_phrase(corrected)
@@ -196,18 +231,17 @@ class NbaTranslator:
                 self._recent_en.append(corrected)
             return cached, (time.perf_counter() - t0) * 1000.0, True
 
-        # 3. Query local llama-server; retry once if output leaks untranslated English words.
-        zh = self._query_llm(self.build_messages(corrected, force_chinese=False))
-        if zh and has_english_leak(zh):
-            retry_zh = self._query_llm(self.build_messages(corrected, force_chinese=True))
-            if retry_zh and _has_chinese(retry_zh) and not has_english_leak(retry_zh):
-                zh = retry_zh
-            elif retry_zh and _has_chinese(retry_zh) and not _has_chinese(zh):
-                zh = retry_zh
+        # 3. Query local llama-server; rewrite via 2-turn self-correction if English leaks.
+        zh = self._query_llm(self.build_messages(corrected, force_chinese=False), temperature=0.1)
+        if zh and (has_english_leak(zh) or has_prompt_leak(zh)):
+            retry_zh = self._query_llm(self.build_rewrite_messages(corrected, zh), temperature=0.25)
+            if retry_zh and _has_chinese(retry_zh) and not has_prompt_leak(retry_zh):
+                if not has_english_leak(retry_zh) or not _has_chinese(zh) or has_prompt_leak(zh):
+                    zh = retry_zh
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         if zh:
-            if _has_chinese(zh) and not has_english_leak(zh):
+            if _has_chinese(zh) and not has_english_leak(zh) and not has_prompt_leak(zh):
                 self._cache_put(cache_key, zh)
             if self.config.context_turns > 0:
                 self._recent_en.append(corrected)

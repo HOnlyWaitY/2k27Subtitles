@@ -132,6 +132,13 @@ class NbaGlossary:
             (re.compile(rf"(?<!\w){re.escape(en)}(?!\w)", re.IGNORECASE), en, zh)
             for en, zh in items
         ]
+        # Normalized exact entity lookup ("MP", "LeBron James", "Cleveland Cavaliers", etc.)
+        # for 0ms translation of bare PA/DJ player announcements without LLM hallucination.
+        self._exact_entities: dict[str, str] = {}
+        for en, zh in self.terms.items():
+            key = normalize_phrase(en)
+            if key:
+                self._exact_entities[key] = zh
 
     def correct_asr_text(self, text: str) -> str:
         """Apply phonetic post-corrections and NBA game-clock normalization."""
@@ -149,6 +156,18 @@ class NbaGlossary:
         if not norm:
             return None
         return self.catchphrases.get(norm)
+
+    def lookup_exact_entity(self, text: str) -> str | None:
+        """Return an exact Chinese name when the entire utterance is a single known player/team/term."""
+        norm = normalize_phrase(text)
+        if not norm:
+            return None
+        hit = self._exact_entities.get(norm)
+        if hit is not None:
+            return hit
+        if norm.startswith("the "):
+            return self._exact_entities.get(norm[4:].strip())
+        return None
 
     def match_terms(self, text: str, limit: int = 8) -> list[tuple[str, str]]:
         """Extract only the NBA names/terms present in `text` for compact LLM prompting."""

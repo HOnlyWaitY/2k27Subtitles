@@ -325,6 +325,134 @@ def test_mm_hmm_and_dangling_words_are_filtered_and_supersonics_fixed() -> None:
     assert glossary.correct_asr_text("We've got the Seattle Super Science tonight.") == (
         "We've got the Seattle SuperSonics tonight."
     )
+    assert glossary.correct_asr_text("Pastor Lewis.") == "pass to Lewis."
+    assert glossary.correct_asr_text("Green on Alan.") == "screen on Allen."
+    assert glossary.correct_asr_text("Zurad Manovich.") == "pass to Radmanovic."
+    assert glossary.correct_asr_text("Alan shot us off.") == "Allen shot is off."
+    assert glossary.correct_asr_text("Seattle Fowl") == "Seattle foul"
+    assert glossary.correct_asr_text("Ellen dresses") == "Allen drives"
+    assert glossary.lookup_catchphrase("Two shots.") == "两次罚球！"
+    assert glossary.lookup_catchphrase("First team foul.") == "全队第1次犯规。"
+
+
+def test_intact_4_2s_sentence_is_not_prematurely_split_without_pause() -> None:
+    """A continuous 4.2s sentence with no 160ms silence break stays 100% intact (no orphan last word)."""
+    asr = _CountingAsr(["He made the decision to huddle up with his guys and talk about strategy."])
+    trans = _CountingTranslator(
+        {"He made the decision to huddle up with his guys and talk about strategy.": "他决定召集队友围在一起商讨战术。"}
+    )
+    proc = DryStemSessionProcessor(
+        audio_config=AudioConfig(enable_pa_channel=True, enable_dry_stem_cache=False),
+        recognizer=asr,
+        translator=trans,
+        glossary=_make_glossary(),
+        cache=None,
+    )
+    events: list[SubtitleEvent] = []
+    proc.start(on_subtitle=events.append)
+
+    # Continuous 4.2s speech (no >=160ms silence gap), below 5.2s hard cap
+    t = np.arange(int(48000 * 4.2), dtype=np.float32) / 48000.0
+    speech = np.clip(np.round(np.sin(2.0 * np.pi * 300.0 * t) * 0.5 * 32767.0), -32768, 32767).astype("<i2").tobytes()
+    t0 = time.monotonic() + 60.0
+    proc.handle_packet(MSG_VOICE_CREATE, CH_COMMENTARY, 0, 601, 48000, b"", now=t0)
+    proc.handle_packet(MSG_AUDIO_CHUNK, CH_COMMENTARY, 0, 601, 48000, speech, now=t0 + 0.05)
+
+    time.sleep(0.08)
+    assert len(events) == 0  # Not prematurely split at 3.4s!
+
+    proc.handle_packet(MSG_VOICE_END, CH_COMMENTARY, 0, 601, 48000, b"", now=t0 + 0.4)
+    deadline = time.monotonic() + 2.0
+    while len(events) < 1 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert len(events) == 1
+    assert events[0].metrics.buf_ms >= 4150.0
+    proc.stop(drain=True)
+
+
+def test_dry_stem_cache_auto_heals_stale_leaky_entries(tmp_path: Path) -> None:
+    """Previously cached English-leaking or prompt-leaking rows must be bypassed and overwritten."""
+    from nba2k_subtitles.cache.dry_stem_cache import compute_dry_stem_hashes
+
+    cache = DryStemCache(tmp_path / "heal.sqlite3")
+    pcm = _pcm16_48k_tone(330.0, 0.75, amp=0.55)
+    pcm_16k, _ = resample_mono_to_16k(
+        np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0,
+        48000,
+    )
+    ex_h, norm_h = compute_dry_stem_hashes(pcm_16k)
+    # Seed a corrupted v0.2.1 cache row
+    cache.store(ex_h, norm_h, "commentary", 750, "Here's Rodmanovich.", "罗德曼ovich来了")
+
+    asr = _CountingAsr(["Here's Rodmanovich."])
+    trans = _CountingTranslator({"Here's Radmanovic.": "拉德马诺维奇持球。"})
+    proc = DryStemSessionProcessor(
+        audio_config=AudioConfig(enable_pa_channel=True, enable_dry_stem_cache=True),
+        recognizer=asr,
+        translator=trans,
+        glossary=_make_glossary(),
+        cache=cache,
+    )
+    events: list[SubtitleEvent] = []
+    proc.start(on_subtitle=events.append)
+
+    proc.handle_packet(MSG_AUDIO_CHUNK, CH_COMMENTARY, FLAG_EOS, 701, 48000, pcm)
+    deadline = time.monotonic() + 2.0
+    while len(events) < 1 and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    assert len(events) == 1
+    assert events[0].provider == ProviderKind.XAUDIO2_DRY
+    assert events[0].translation == "拉德马诺维奇持球。"
+
+    # Subsequent replay hits the newly healed SQLite row in 0ms!
+    proc.handle_packet(MSG_AUDIO_CHUNK, CH_COMMENTARY, FLAG_EOS, 702, 48000, pcm)
+    deadline = time.monotonic() + 2.0
+    while len(events) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    assert len(events) == 2
+    assert events[1].provider == ProviderKind.FINGERPRINT
+    assert events[1].translation == "拉德马诺维奇持球。"
+    assert asr.calls == 1
+    proc.stop(drain=True)
+    cache.close()
+
+
+def test_exact_entity_bypass_prevents_pa_hallucination_and_prompt_leak() -> None:
+    import httpx
+    from nba2k_subtitles.config import TranslationConfig
+    from nba2k_subtitles.translate.translator import NbaTranslator
+
+    llm_calls = [0]
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        llm_calls[0] += 1
+        body = req.read().decode("utf-8")
+        # First call leaks English, second call (2-turn rewrite) returns clean Chinese
+        if "上面译文中夹杂的英文词" in body:
+            return httpx.Response(200, json={"choices": [{"message": {"content": "这种拼劲真是太惊人了。"}}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "这种拼劲真是 amazing。"}}]})
+
+    glossary = _make_glossary()
+    glossary.set_mycareer_name("MP", "黄宗佳")
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    tr = NbaTranslator("http://127.0.0.1:9999/v1", TranslationConfig(), glossary, client=client)
+
+    # Bare player names on PA/DJ must bypass LLM with 0 calls!
+    zh_mp, _, hit_mp = tr.translate("MP")
+    zh_wagner, _, hit_wagner = tr.translate("Dewan Wagner")
+    zh_z, _, hit_z = tr.translate("Cedrunus Ilgoskis.")
+    assert (zh_mp, hit_mp) == ("黄宗佳", True)
+    assert (zh_wagner, hit_wagner) == ("达胡安·瓦格纳", True)
+    assert (zh_z, hit_z) == ("扎伊德鲁纳斯·伊尔戈斯卡斯", True)
+    assert llm_calls[0] == 0
+
+    # Sentence with English leak triggers 2-turn rewrite and returns clean Chinese
+    zh_clean, _, hit_clean = tr.translate("This kind of effort is amazing.")
+    assert zh_clean == "这种拼劲真是太惊人了。"
+    assert hit_clean is False
+    assert llm_calls[0] == 2
 
 
 def test_hybrid_arbiter_dual_channel_and_xaudio2_priority() -> None:

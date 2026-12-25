@@ -37,7 +37,12 @@ from ..audio.vad_asr import (
 from ..cache.dry_stem_cache import DryStemCache, compute_dry_stem_hashes
 from ..config import AudioConfig
 from ..glossary import NbaGlossary
-from ..translate.translator import TextTranslatorProtocol, estimate_display_seconds
+from ..translate.translator import (
+    TextTranslatorProtocol,
+    estimate_display_seconds,
+    has_english_leak,
+    has_prompt_leak,
+)
 from ..types import (
     LatencyMetrics,
     ProviderKind,
@@ -67,13 +72,21 @@ TARGET_SR = 16000
 MIN_CLIP_SAMPLES_16K = int(TARGET_SR * 0.16)      # 160 ms (keeps short PA/DJ & crisp calls)
 # NBA 2K27 uses an 8-slot ring buffer per SourceVoice (8 x 340 ms = 2.714 s):
 # - Clips <= 2.55 s finish submitting in < 50 ms -> flush fast after 160 ms idle.
-# - Streaming clips > 2.71 s refill one 340 ms chunk every 340 ms -> NEVER flush
-#   earlier than 650 ms idle, otherwise every 340 ms refill gets chopped into confetti!
+# - Streaming clips > 2.71 s refill one 340 ms chunk every 340 ms -> wait 650 ms idle.
 SHORT_IDLE_FLUSH_SECONDS = 0.16
 STREAM_IDLE_FLUSH_SECONDS = 0.65
 STREAM_PREBUFFER_THRESHOLD_SAMPLES = int(TARGET_SR * 2.55)
-STREAM_SPLIT_SAMPLES_16K = int(TARGET_SR * 3.4)   # Split long monologues (>3.4s) cleanly at dry pauses
-STREAM_LOOKBACK_WINDOWS = 44                      # ~1.40 s trough search window
+# Natural dry-stem sentence splitting:
+# - Once >= 2.4 s accumulated, split cleanly ONLY if a genuine >= 160 ms dry silence pause
+#   occurs (true period / breath break), leaving intact sentences up to 5.2 s uncut.
+# - Hard cap at 5.2 s falls back to quietest word-gap trough in the last ~1.8 s.
+NATURAL_PAUSE_SPLIT_MIN_SAMPLES = int(TARGET_SR * 2.4)
+NATURAL_PAUSE_MIN_PREFIX_FRAMES = 56              # ~1.79 s minimum first clause
+NATURAL_PAUSE_MIN_TAIL_FRAMES = 8                 # ~0.26 s confirming speech resumed after pause
+NATURAL_PAUSE_MIN_RUN_FRAMES = 5                  # >= 160 ms true dry silence
+NATURAL_PAUSE_RMS_THRESHOLD = 0.018               # ~-35 dBFS on noise-free dry stem
+STREAM_SPLIT_SAMPLES_16K = int(TARGET_SR * 5.2)   # Hard cap for non-stop monologues
+STREAM_LOOKBACK_WINDOWS = 56                      # ~1.80 s trough search window on hard cap
 STREAM_OVERLAP_SAMPLES = int(TARGET_SR * 0.064)   # 64 ms boundary safety overlap
 MAX_PAYLOAD_BYTES = 2 * 1024 * 1024               # 2 MB sanity cap per packet
 
@@ -328,7 +341,9 @@ class DryStemSessionProcessor:
                 if flags & FLAG_EOS:
                     self._emit_voice_buffer_locked(st, is_stream_slice=st.streamed_any, now=ts)
                 elif st.total_samples_16k >= STREAM_SPLIT_SAMPLES_16K:
-                    self._stream_split_voice_locked(st, now=ts)
+                    self._stream_split_voice_locked(st, now=ts, force=True)
+                elif st.total_samples_16k >= NATURAL_PAUSE_SPLIT_MIN_SAMPLES:
+                    self._stream_split_voice_locked(st, now=ts, force=False)
                 return
 
             if msg_type == MSG_VOICE_END:
@@ -356,8 +371,39 @@ class DryStemSessionProcessor:
                     self._emit_voice_buffer_locked(st, is_stream_slice=st.streamed_any, now=ts)
             self._voices.clear()
 
-    def _stream_split_voice_locked(self, st: _VoiceState, now: float) -> None:
-        """Split a long continuous dry monologue (>3.4s) at the quietest natural word gap."""
+    @staticmethod
+    def _find_dry_sentence_pause(frames: list[np.ndarray]) -> int | None:
+        """Locate the latest genuine >=160ms dry-stem silence run (a real sentence break).
+
+        Requires at least ~1.8s of speech before the pause and ~0.26s of resumed speech
+        after the pause so we never slice trailing silence or chop words mid-clause.
+        """
+        total = len(frames)
+        max_end = total - NATURAL_PAUSE_MIN_TAIL_FRAMES
+        if max_end <= NATURAL_PAUSE_MIN_PREFIX_FRAMES + NATURAL_PAUSE_MIN_RUN_FRAMES:
+            return None
+
+        rms_vals = [float(np.sqrt(np.mean(np.square(f, dtype=np.float64)))) for f in frames]
+        # Require non-trivial speech activity in the tail so we know the next clause actually started.
+        if max(rms_vals[max_end:]) < NATURAL_PAUSE_RMS_THRESHOLD * 1.6:
+            return None
+
+        best_mid: int | None = None
+        run_start: int | None = None
+        for idx in range(NATURAL_PAUSE_MIN_PREFIX_FRAMES, max_end):
+            if rms_vals[idx] < NATURAL_PAUSE_RMS_THRESHOLD:
+                if run_start is None:
+                    run_start = idx
+            else:
+                if run_start is not None and (idx - run_start) >= NATURAL_PAUSE_MIN_RUN_FRAMES:
+                    best_mid = (run_start + idx) // 2
+                run_start = None
+        if run_start is not None and (max_end - run_start) >= NATURAL_PAUSE_MIN_RUN_FRAMES:
+            best_mid = (run_start + max_end) // 2
+        return best_mid
+
+    def _stream_split_voice_locked(self, st: _VoiceState, now: float, *, force: bool = True) -> None:
+        """Split a long dry monologue at a genuine sentence pause (>=2.4s) or quiet trough at hard cap (5.2s)."""
         audio = np.concatenate(st.chunks_16k) if len(st.chunks_16k) > 1 else st.chunks_16k[0]
         n_frames = audio.size // VAD_WINDOW_SAMPLES
         if n_frames < 16:
@@ -366,10 +412,20 @@ class DryStemSessionProcessor:
             audio[i * VAD_WINDOW_SAMPLES : (i + 1) * VAD_WINDOW_SAMPLES]
             for i in range(n_frames)
         ]
-        cut_idx = find_quiet_cut_index(frames, lookback_windows=STREAM_LOOKBACK_WINDOWS, min_prefix=12)
+
+        pause_idx = self._find_dry_sentence_pause(frames)
+        if pause_idx is not None:
+            cut_idx = pause_idx
+            overlap = 0  # Cutting cleanly inside a true >=160ms silence pause needs zero overlap.
+        elif force:
+            cut_idx = find_quiet_cut_index(frames, lookback_windows=STREAM_LOOKBACK_WINDOWS, min_prefix=24)
+            overlap = STREAM_OVERLAP_SAMPLES
+        else:
+            return
+
         cut_sample = cut_idx * VAD_WINDOW_SAMPLES
         emit_audio = audio[:cut_sample].copy()
-        keep_start = max(0, cut_sample - STREAM_OVERLAP_SAMPLES)
+        keep_start = max(0, cut_sample - overlap)
         tail = audio[keep_start:].copy()
 
         st.streamed_any = True
@@ -463,7 +519,9 @@ class DryStemSessionProcessor:
         if self.cache is not None and self.audio_config.enable_dry_stem_cache:
             exact_hash, norm_hash = compute_dry_stem_hashes(job.samples_16k)
             cached = self.cache.lookup(exact_hash, norm_hash, job.channel.value)
-            if cached is not None:
+            # Auto-heal: bypass previously cached translations that leaked English or prompt text
+            # so they re-translate cleanly and overwrite the stale SQLite row.
+            if cached is not None and not has_english_leak(cached.chinese) and not has_prompt_leak(cached.chinese):
                 elapsed_ms = (time.monotonic() - t0) * 1000.0
                 self._emit_subtitle(
                     channel=job.channel,
@@ -492,7 +550,13 @@ class DryStemSessionProcessor:
         if not zh.strip():
             return
 
-        if self.cache is not None and self.audio_config.enable_dry_stem_cache and exact_hash:
+        if (
+            self.cache is not None
+            and self.audio_config.enable_dry_stem_cache
+            and exact_hash
+            and not has_english_leak(zh)
+            and not has_prompt_leak(zh)
+        ):
             self.cache.store(
                 exact_hash=exact_hash,
                 norm_hash=norm_hash,
