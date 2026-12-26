@@ -59,6 +59,8 @@
     "pa_anchor_x": 0.5,
     "pa_anchor_y": 0.14,
     "pa_font_size": 22,
+    "auto_match_session": true,
+    "open_console_on_start": true,
     "enable_web_overlay": true,
     "web_overlay_port": 8765
   }

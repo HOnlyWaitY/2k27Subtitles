@@ -11,6 +11,8 @@ Shares a single Parakeet TDT recognizer and a single local llama-server across:
 from __future__ import annotations
 
 import sys
+import threading
+from typing import Callable
 
 from ..assets import AssetManager
 from ..audio.capture import AudioSource, create_audio_source
@@ -69,7 +71,15 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
         self._dry_processor: DryStemSessionProcessor | None = None
         self._xaudio2_bridge: XAudio2NamedPipeBridge | None = None
         self._xaudio2_connected = False
+        self._connection_sinks: list[Callable[[bool], None]] = []
+        self._parakeet_dir = None
+        self._on_status: StatusCallback | None = None
+        self._reload_lock = threading.Lock()
+        self._reload_gen = 0
         self._started = False
+
+    def add_connection_sink(self, callback: Callable[[bool], None]) -> None:
+        self._connection_sinks.append(callback)
 
     @property
     def xaudio2_connected(self) -> bool:
@@ -83,6 +93,49 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
         except Exception:
             return 0
 
+    def reload_hotwords_async(self, on_status: StatusCallback | None = None) -> None:
+        """Rebuild Parakeet BPE hotwords in background (zero pause) when matchup teams change."""
+        if (
+            not self._started
+            or self._injected_recognizer is not None
+            or self._parakeet_dir is None
+            or not self.config.asr.use_hotwords
+        ):
+            return
+        status_cb = on_status or self._on_status
+        with self._reload_lock:
+            self._reload_gen += 1
+            gen = self._reload_gen
+
+        def _worker() -> None:
+            try:
+                hotwords_list = self.glossary.active_hotwords()
+                if not hotwords_list:
+                    return
+                hw_file = self.glossary.export_asr_hotwords(self._parakeet_dir / "active_hotwords.txt")
+                new_rec = SherpaParakeetRecognizer(
+                    model_dir=self._parakeet_dir,
+                    num_threads=self.config.asr.num_threads,
+                    hotwords_file=hw_file,
+                    hotwords_score=self.config.asr.hotwords_score,
+                )
+                with self._reload_lock:
+                    if gen != self._reload_gen or not self._started:
+                        return
+                    if self._dry_processor is not None:
+                        self._dry_processor.recognizer = new_rec
+                    if self._asr_engine is not None:
+                        self._asr_engine.recognizer = new_rec
+                if status_cb:
+                    teams = [self.glossary.team_display_name(c) for c in self.config.glossary.active_teams]
+                    label = " vs ".join(teams) if teams else "全赛季"
+                    status_cb(f"已动态聚焦 Parakeet 球星热词：{label}（{len(hotwords_list)} 词）")
+            except Exception as exc:
+                if status_cb:
+                    status_cb(f"动态切换热词跳过：{exc}")
+
+        threading.Thread(target=_worker, name="hotword-reloader", daemon=True).start()
+
     def start(
         self,
         on_subtitle: SubtitleCallback,
@@ -90,6 +143,7 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
     ) -> None:
         if self._started:
             return
+        self._on_status = on_status
         assets = AssetManager(self.config)
         paths = assets.resolve_paths()
 
@@ -119,15 +173,17 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
                 glossary=self.glossary,
             )
 
-        # 2. Prepare shared Parakeet TDT recognizer (with active season BPE hotwords).
+        # 2. Prepare shared Parakeet TDT recognizer (with active season / matchup BPE hotwords).
         recognizer = self._injected_recognizer
         if recognizer is None:
             if not (paths.parakeet_dir / "encoder.int8.onnx").exists():
                 raise FileNotFoundError(
                     f"未找到 Parakeet 语音识别模型 ({paths.parakeet_dir})，请先运行：nba2k-subtitles download"
                 )
+            self._parakeet_dir = paths.parakeet_dir
             hotwords_file = None
-            if self.config.asr.use_hotwords and self.glossary.hotwords:
+            active_hw = self.glossary.active_hotwords()
+            if self.config.asr.use_hotwords and active_hw:
                 hotwords_file = self.glossary.export_asr_hotwords(paths.parakeet_dir / "active_hotwords.txt")
             if on_status:
                 seasons = ",".join(self.glossary.loaded_seasons) or "基础词典"
@@ -141,7 +197,7 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
                 hotwords_score=self.config.asr.hotwords_score,
             )
             if on_status and getattr(recognizer, "hotwords_active", False):
-                on_status(f"已启用 Parakeet BPE 球星热词偏置（{len(self.glossary.hotwords)} 词）")
+                on_status(f"已启用 Parakeet BPE 球星热词偏置（{len(active_hw)} 词）")
 
         source_mode = (self.config.audio.source_mode or "auto").lower()
         want_xaudio2 = (
@@ -167,6 +223,11 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
 
             def _on_conn_change(connected: bool) -> None:
                 self._xaudio2_connected = connected
+                for cb in list(self._connection_sinks):
+                    try:
+                        cb(connected)
+                    except Exception:
+                        pass
 
             self._xaudio2_bridge = XAudio2NamedPipeBridge(
                 pipe_name=self.config.audio.xaudio2_pipe_name,

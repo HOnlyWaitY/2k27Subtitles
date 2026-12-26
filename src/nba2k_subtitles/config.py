@@ -168,6 +168,10 @@ class HudConfig:
     pa_anchor_x: float = 0.50
     pa_anchor_y: float = 0.14
     pa_font_size: int = 22
+    # Automatically split per-game commentary logs and auto-detect teams from broadcast intro & PA.
+    auto_match_session: bool = True
+    # Open the Match Control Console window automatically when launching the HUD app.
+    open_console_on_start: bool = True
 
 
 @dataclass

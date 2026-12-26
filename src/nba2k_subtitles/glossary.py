@@ -57,11 +57,14 @@ class NbaGlossary:
     ) -> None:
         self.config = config or GlossaryConfig()
         self.terms: dict[str, str] = {}
+        self.teams: dict[str, dict[str, object]] = {}
+        self.team_rosters: dict[str, list[str]] = {}
         self._phonetic_raw: dict[str, str] = {}
         self.phonetic_corrections: list[tuple[re.Pattern[str], str]] = []
         self.catchphrases: dict[str, str] = {}
         self.hotwords: list[str] = []
         self._term_patterns: list[tuple[re.Pattern[str], str, str]] = []
+        self._team_patterns: list[tuple[re.Pattern[str], str]] = []
         self.loaded_seasons: list[str] = []
 
         if glossary_path is not None and glossary_path.exists():
@@ -75,11 +78,20 @@ class NbaGlossary:
 
         active_teams = {t.upper() for t in self.config.active_teams}
         for abbr, info in raw.get("teams", {}).items():
+            code = abbr.upper()
             zh = str(info["zh"])
-            for alias in info.get("en", []):
-                self.terms[str(alias)] = zh
-            if abbr.upper() in active_teams:
-                self.terms[abbr.upper()] = zh
+            aliases = [str(a) for a in info.get("en", []) if str(a).strip()]
+            self.teams[code] = {"zh": zh, "aliases": aliases}
+            for alias in aliases:
+                self.terms[alias] = zh
+            if code in active_teams:
+                self.terms[code] = zh
+
+        for abbr, names in raw.get("team_rosters", {}).items():
+            code = abbr.upper()
+            roster = [str(n).strip() for n in names if str(n).strip()]
+            if roster:
+                self.team_rosters[code] = roster
 
         for en, zh in raw.get("players", {}).items():
             self.terms[str(en)] = str(zh)
@@ -139,6 +151,106 @@ class NbaGlossary:
             key = normalize_phrase(en)
             if key:
                 self._exact_entities[key] = zh
+
+        # Team detection patterns (prefer season-specific era franchises like SEA/NJN/NOH over modern overlaps).
+        alias_pairs: list[tuple[str, str]] = []
+        era_codes = set(self.team_rosters.keys()) if self.team_rosters else set()
+        for code, info in self.teams.items():
+            # When a classic season pack is loaded (e.g. 2003_04 has NOH/SEA/NJN), avoid matching
+            # overlapping modern city aliases (NOP/OKC/BKN) against classic cities like "New Orleans".
+            if era_codes and code in ("NOP", "OKC", "BKN") and code not in era_codes:
+                aliases = [a for a in info.get("aliases", []) if a not in ("New Orleans", "Nets")]
+            else:
+                aliases = list(info.get("aliases", []))
+            for alias in aliases:
+                if len(alias) >= 3:
+                    alias_pairs.append((alias, code))
+        alias_pairs.sort(key=lambda kv: len(kv[0]), reverse=True)
+        self._team_patterns = [
+            (re.compile(rf"(?<!\w){re.escape(alias)}(?!\w)", re.IGNORECASE), code)
+            for alias, code in alias_pairs
+        ]
+
+    def list_teams(self) -> list[tuple[str, str]]:
+        """Return sorted `(abbr, zh_name)` list of available teams for the active season."""
+        era_codes = set(self.team_rosters.keys())
+        codes = list(self.teams.keys())
+        if era_codes:
+            # Put active era teams first (excluding modern replacements like OKC/BKN/NOP unless selected).
+            ordered = sorted(c for c in codes if c in era_codes)
+            extra = sorted(c for c in codes if c not in era_codes and c not in ("OKC", "BKN", "NOP"))
+            codes = ordered + extra
+        else:
+            codes = sorted(codes)
+        return [(c, str(self.teams[c]["zh"])) for c in codes if c in self.teams]
+
+    def team_display_name(self, abbr: str) -> str:
+        code = abbr.strip().upper()
+        info = self.teams.get(code)
+        return str(info["zh"]) if info else code
+
+    def detect_teams_in_text(self, text: str) -> list[str]:
+        """Return deduplicated NBA team codes mentioned in `text`, ordered by appearance."""
+        if not text:
+            return []
+        hits: list[tuple[int, str]] = []
+        seen_spans: list[tuple[int, int]] = []
+        for pat, code in self._team_patterns:
+            m = pat.search(text)
+            if not m:
+                continue
+            s, e = m.span()
+            if any(not (e <= ps or s >= pe) for ps, pe in seen_spans):
+                continue
+            seen_spans.append((s, e))
+            hits.append((s, code))
+        hits.sort(key=lambda kv: kv[0])
+        ordered: list[str] = []
+        for _, code in hits:
+            if code not in ordered:
+                ordered.append(code)
+        return ordered
+
+    def set_active_teams(self, team_codes: list[str]) -> list[str]:
+        """Set the 1-2 active playing teams and prioritize their rosters for ASR/LLM."""
+        cleaned: list[str] = []
+        for c in team_codes:
+            code = c.strip().upper()
+            if code and code in self.teams and code not in cleaned:
+                cleaned.append(code)
+        self.config.active_teams = cleaned
+        for code in cleaned:
+            self.terms[code] = str(self.teams[code]["zh"])
+        self._compile_matchers()
+        return cleaned
+
+    def active_hotwords(self) -> list[str]:
+        """Return focused BPE hotwords: active 2 teams' full rosters when set, else full season list."""
+        active = [c.upper() for c in self.config.active_teams if c.strip()]
+        focused: list[str] = []
+        if self.config.mycareer_name_en.strip():
+            focused.append(self.config.mycareer_name_en.strip())
+
+        matched_any_roster = False
+        for code in active:
+            info = self.teams.get(code)
+            if info:
+                for alias in info.get("aliases", []):
+                    if alias not in focused:
+                        focused.append(alias)
+            roster = self.team_rosters.get(code, [])
+            if roster:
+                matched_any_roster = True
+                for name in roster:
+                    if name not in focused:
+                        focused.append(name)
+
+        if matched_any_roster:
+            for commentator in ("Kevin Harlan", "Clark Kellogg", "Greg Anthony", "David Aldridge"):
+                if commentator not in focused:
+                    focused.append(commentator)
+            return focused
+        return list(self.hotwords)
 
     def correct_asr_text(self, text: str) -> str:
         """Apply phonetic post-corrections and NBA game-clock normalization."""
@@ -202,11 +314,11 @@ class NbaGlossary:
         return "、".join(f"{en}={zh}" for en, zh in pairs)
 
     def export_asr_hotwords(self, output_path: Path, limit: int = 240) -> Path:
-        """Write active season player/commentator names as a sherpa-onnx hotwords file."""
+        """Write active matchup (or full season) player/commentator names as a sherpa-onnx hotwords file."""
         output_path.parent.mkdir(parents=True, exist_ok=True)
         seen: set[str] = set()
         lines: list[str] = []
-        for phrase in self.hotwords:
+        for phrase in self.active_hotwords():
             clean = " ".join(phrase.replace("'", "").split())
             if not clean or len(clean) < 2:
                 continue

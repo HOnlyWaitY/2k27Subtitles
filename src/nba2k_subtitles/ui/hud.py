@@ -24,6 +24,7 @@ from ..audio.capture import list_audio_devices
 from ..config import AppConfig, project_root
 from ..pipeline import SubtitlePipeline
 from ..providers.asr_provider import LiveAsrSubtitleProvider
+from ..session import MatchSessionManager
 from ..types import (
     DisplayMode,
     LatencyMetrics,
@@ -31,6 +32,7 @@ from ..types import (
     SubtitleChannel,
     SubtitleEvent,
 )
+from .console import create_match_console_window
 from .web_overlay import WebOverlayServer
 
 
@@ -115,6 +117,8 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
         startup_failed = Signal(str)
         download_progress = Signal(str, int, int)
         download_finished = Signal(bool, str)
+        session_changed = Signal(object)
+        connection_changed = Signal(bool)
 
     def _make_tray_icon() -> QIcon:
         pm = QPixmap(64, 64)
@@ -134,11 +138,17 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
     class SubtitleHudWindow(QWidget):
         """Frameless single-line translucent subtitle bar (supports Commentary & PA/DJ lanes)."""
 
-        def __init__(self, cfg: AppConfig, channel: SubtitleChannel = SubtitleChannel.COMMENTARY) -> None:
+        def __init__(
+            self,
+            cfg: AppConfig,
+            channel: SubtitleChannel = SubtitleChannel.COMMENTARY,
+            per_game_logging_active=None,
+        ) -> None:
             super().__init__(None)
             self.cfg = cfg
             self.channel = channel
             self._is_pa = channel == SubtitleChannel.PA_DJ
+            self._per_game_logging_active = per_game_logging_active or (lambda: False)
             self._drag_origin: QPoint | None = None
             self._unlocked = not cfg.hud.click_through
             self._has_content = False
@@ -386,7 +396,7 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             mode = self.cfg.hud.display_mode
             if event.is_draft and mode == DisplayMode.CHINESE_ONLY.value:
                 return
-            if not event.is_draft:
+            if not event.is_draft and not self._per_game_logging_active():
                 m = event.metrics
                 level = "PA" if self._is_pa else "SUB"
                 src_tag = ""
@@ -699,9 +709,11 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
     app.setQuitOnLastWindowClosed(False)
 
     bridge = Bridge()
-    hud = SubtitleHudWindow(config, channel=SubtitleChannel.COMMENTARY)
-    pa_hud = SubtitleHudWindow(config, channel=SubtitleChannel.PA_DJ)
     pipeline = SubtitlePipeline(config)
+    session_mgr = MatchSessionManager(config, pipeline.glossary)
+    is_game_log_active = lambda: session_mgr.snapshot().active  # noqa: E731
+    hud = SubtitleHudWindow(config, channel=SubtitleChannel.COMMENTARY, per_game_logging_active=is_game_log_active)
+    pa_hud = SubtitleHudWindow(config, channel=SubtitleChannel.PA_DJ, per_game_logging_active=is_game_log_active)
     web_overlay: WebOverlayServer | None = None
     last_error = [""]
 
@@ -713,24 +725,50 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
         except OSError:
             web_overlay = None
 
-    def _dispatch_subtitle(event: SubtitleEvent) -> None:
-        if event.channel == SubtitleChannel.PA_DJ:
-            if config.hud.show_pa_hud:
-                pa_hud.show_event(event)
-        else:
-            hud.show_event(event)
+    # Record every finalized subtitle into its dedicated per-game log under `logs/games/`.
+    pipeline.add_subtitle_sink(session_mgr.record_event)
 
-    bridge.subtitle_received.connect(_dispatch_subtitle)
-    pipeline.add_subtitle_sink(lambda ev: bridge.subtitle_received.emit(ev))
+    def _on_teams_changed(_teams: list[str]) -> None:
+        config.save(config_path)
+        if isinstance(pipeline.primary_provider, LiveAsrSubtitleProvider):
+            pipeline.primary_provider.reload_hotwords_async(
+                on_status=lambda m: bridge.status_received.emit(m)
+            )
+
+    session_mgr.set_callbacks(
+        on_teams_changed=_on_teams_changed,
+        on_session_changed=lambda snap: bridge.session_changed.emit(snap),
+        on_status=lambda msg: bridge.status_received.emit(msg),
+    )
+
+    if isinstance(pipeline.primary_provider, LiveAsrSubtitleProvider):
+        def _on_x2_conn(connected: bool) -> None:
+            session_mgr.on_xaudio2_connection_change(connected)
+            bridge.connection_changed.emit(connected)
+
+        pipeline.primary_provider.add_connection_sink(_on_x2_conn)
 
     tray = QSystemTrayIcon(_make_tray_icon(), app)
-    tray.setToolTip("NBA 2K27 实时解说与现场DJ中文字幕")
+    tray.setToolTip("NBA 2K27 实时解说与现场DJ中文字幕（双击打开比赛控制台）")
 
     menu = QMenu()
     status_action = QAction("状态：初始化中...", menu)
     status_action.setEnabled(False)
     menu.addAction(status_action)
     menu.addSeparator()
+
+    console_holder: list = []
+
+    def _show_console() -> None:
+        if console_holder:
+            win = console_holder[0]
+            win.show()
+            win.raise_()
+            win.activateWindow()
+
+    open_console_action = QAction("打开比赛控制台（赛前选队 / 单局日志）...", menu)
+    open_console_action.triggered.connect(_show_console)
+    menu.addAction(open_console_action)
 
     toggle_vis_action = QAction("隐藏 / 显示解说字幕条", menu)
     toggle_vis_action.triggered.connect(lambda: hud.setVisible(not hud.isVisible()))
@@ -754,6 +792,15 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
     drag_action.setCheckable(True)
 
     def _toggle_drag(checked: bool) -> None:
+        drag_action.blockSignals(True)
+        drag_action.setChecked(checked)
+        drag_action.blockSignals(False)
+        if console_holder:
+            btn = console_holder[0].drag_btn
+            btn.blockSignals(True)
+            btn.setChecked(checked)
+            btn.setText("锁定字幕位置" if checked else "解锁拖动字幕")
+            btn.blockSignals(False)
         hud.set_unlocked(checked)
         if checked:
             if config.hud.show_pa_hud:
@@ -780,8 +827,10 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
         if dlg.exec():
             pa_vis_action.setChecked(config.hud.show_pa_hud)
             bilingual_action.setChecked(config.hud.display_mode == DisplayMode.BILINGUAL.value)
+            if console_holder:
+                console_holder[0].populate_teams()
 
-    settings_action = QAction("设置与预览...", menu)
+    settings_action = QAction("高级设置与预览...", menu)
     settings_action.triggered.connect(_open_settings)
     menu.addAction(settings_action)
 
@@ -791,7 +840,7 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             QMessageBox.warning(
                 None,
                 "未找到桥接脚本",
-                f"找不到脚本文件：\n{script_path}\n\n请确认已解压完整 v0.2.0 发布包。",
+                f"找不到脚本文件：\n{script_path}\n\n请确认已解压完整发布包。",
             )
             return
         if sys.platform == "win32":
@@ -821,6 +870,8 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
         if isinstance(pipeline.primary_provider, LiveAsrSubtitleProvider):
             x2_state = "已连接（纯净干声直连中）" if pipeline.primary_provider.xaudio2_connected else "等待连接（WASAPI 自动兜底）"
             cache_n = pipeline.primary_provider.dry_stem_cache_count()
+        snap = session_mgr.snapshot()
+        game_log = str(snap.log_path) if snap.log_path else str(session_mgr.games_dir)
         QMessageBox.information(
             None,
             "运行状态与日志详情",
@@ -828,7 +879,8 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             f"XAudio2 干声桥接：{x2_state}\n"
             f"本地干声缓存条数：{cache_n}\n"
             f"模型与缓存目录：{config.resolved_data_dir()}\n"
-            f"日志文件：{_log_file_path()}",
+            f"单局解说日志：{game_log}\n"
+            f"全局运行日志：{_log_file_path()}",
         )
 
     err_action = QAction("查看运行状态 / 日志路径...", menu)
@@ -844,15 +896,44 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
     quit_action = QAction("退出", menu)
 
     def _shutdown() -> None:
+        session_mgr.end_match(reason="程序退出")
         pipeline.stop()
         if web_overlay is not None:
             web_overlay.stop()
+        if console_holder:
+            console_holder[0].force_close()
         tray.hide()
         app.quit()
 
     quit_action.triggered.connect(_shutdown)
     menu.addAction(quit_action)
 
+    console = create_match_console_window(
+        config=config,
+        config_path=config_path,
+        session_mgr=session_mgr,
+        on_open_settings=_open_settings,
+        on_toggle_drag=_toggle_drag,
+        on_request_quit=_shutdown,
+    )
+    console_holder.append(console)
+
+    def _dispatch_subtitle(event: SubtitleEvent) -> None:
+        if event.channel == SubtitleChannel.PA_DJ:
+            if config.hud.show_pa_hud:
+                pa_hud.show_event(event)
+        else:
+            hud.show_event(event)
+        console.append_event(event)
+
+    bridge.subtitle_received.connect(_dispatch_subtitle)
+    pipeline.add_subtitle_sink(lambda ev: bridge.subtitle_received.emit(ev))
+
+    def _on_tray_activated(reason) -> None:
+        if reason in (QSystemTrayIcon.DoubleClick, QSystemTrayIcon.Trigger):
+            _show_console()
+
+    tray.activated.connect(_on_tray_activated)
     tray.setContextMenu(menu)
     tray.show()
 
@@ -860,11 +941,26 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
         _append_log("INFO", msg)
         short = msg if len(msg) <= 46 else msg[:43] + "..."
         status_action.setText(f"状态：{short}")
+        console.set_status_text(msg)
+        if isinstance(pipeline.primary_provider, LiveAsrSubtitleProvider):
+            console.set_connection_state(
+                pipeline.primary_provider.xaudio2_connected,
+                pipeline.primary_provider.dry_stem_cache_count(),
+            )
+
+    def _on_conn_ui(connected: bool) -> None:
+        cache_n = (
+            pipeline.primary_provider.dry_stem_cache_count()
+            if isinstance(pipeline.primary_provider, LiveAsrSubtitleProvider)
+            else 0
+        )
+        console.set_connection_state(connected, cache_n)
 
     def _on_startup_failed(full_err: str) -> None:
         last_error[0] = full_err
         _append_log("ERROR", full_err)
         status_action.setText("状态：启动失败（点下方「查看报错详情」）")
+        console.set_status_text(f"启动失败：{full_err}")
         QMessageBox.warning(
             None,
             "NBA 2K27 字幕启动失败",
@@ -876,7 +972,12 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
 
     bridge.status_received.connect(_on_status)
     bridge.startup_failed.connect(_on_startup_failed)
+    bridge.session_changed.connect(console.update_session)
+    bridge.connection_changed.connect(_on_conn_ui)
     pipeline.add_status_sink(lambda msg: bridge.status_received.emit(msg))
+
+    if config.hud.open_console_on_start:
+        console.show()
 
     def _start_pipeline_async() -> None:
         def _worker() -> None:
