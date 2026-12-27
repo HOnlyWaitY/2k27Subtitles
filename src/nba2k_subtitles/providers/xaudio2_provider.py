@@ -42,6 +42,7 @@ from ..translate.translator import (
     estimate_display_seconds,
     has_english_leak,
     has_prompt_leak,
+    lookup_deterministic_translation,
 )
 from ..types import (
     LatencyMetrics,
@@ -519,25 +520,74 @@ class DryStemSessionProcessor:
         if self.cache is not None and self.audio_config.enable_dry_stem_cache:
             exact_hash, norm_hash = compute_dry_stem_hashes(job.samples_16k)
             cached = self.cache.lookup(exact_hash, norm_hash, job.channel.value)
-            # Auto-heal: bypass previously cached translations that leaked English or prompt text
-            # so they re-translate cleanly and overwrite the stale SQLite row.
-            if cached is not None and not has_english_leak(cached.chinese) and not has_prompt_leak(cached.chinese):
-                elapsed_ms = (time.monotonic() - t0) * 1000.0
-                self._emit_subtitle(
-                    channel=job.channel,
-                    provider=ProviderKind.FINGERPRINT,
-                    original=cached.english,
-                    translation=cached.chinese,
-                    metrics=LatencyMetrics(
-                        buf_ms=round(dur_ms, 1),
-                        vad_wait_ms=0.0,
-                        asr_ms=0.0,
-                        translate_ms=0.0,
-                        total_ms=round(elapsed_ms, 1),
-                        cache_hit=True,
-                    ),
+            if cached is not None:
+                # Re-apply latest phonetic fixes + deterministic rules to cached English so stale
+                # rows from older versions (e.g. "MPs"->"秒", "Here's Sheck."->"塞奇上场了", "By 16"->"还剩16秒")
+                # heal automatically on first encounter without deleting commentary_cache.sqlite3!
+                re_en = self.glossary.correct_asr_text(cached.english)
+                det_zh = (
+                    self.glossary.lookup_catchphrase(re_en)
+                    or self.glossary.lookup_exact_entity(re_en)
+                    or lookup_deterministic_translation(re_en, self.glossary)
                 )
-                return
+                if det_zh is not None:
+                    if re_en != cached.english or det_zh != cached.chinese:
+                        self.cache.store(
+                            exact_hash=exact_hash,
+                            norm_hash=norm_hash,
+                            channel=job.channel.value,
+                            duration_ms=int(round(dur_ms)),
+                            english=re_en,
+                            chinese=det_zh,
+                        )
+                    elapsed_ms = (time.monotonic() - t0) * 1000.0
+                    self._emit_subtitle(
+                        channel=job.channel,
+                        provider=ProviderKind.FINGERPRINT,
+                        original=re_en,
+                        translation=det_zh,
+                        metrics=LatencyMetrics(
+                            buf_ms=round(dur_ms, 1),
+                            vad_wait_ms=0.0,
+                            asr_ms=0.0,
+                            translate_ms=0.0,
+                            total_ms=round(elapsed_ms, 1),
+                            cache_hit=True,
+                        ),
+                    )
+                    return
+
+                en_changed = re_en != cached.english
+                cached_zh = cached.chinese
+                mc_en = self.glossary.config.mycareer_name_en.strip()
+                mc_zh = self.glossary.config.mycareer_name_zh.strip()
+                if mc_en and mc_zh and mc_en.lower() != mc_zh.lower():
+                    import re as _re
+
+                    cached_zh = _re.sub(
+                        rf"(?<![A-Za-z0-9]){_re.escape(mc_en)}(?![A-Za-z0-9])",
+                        mc_zh,
+                        cached_zh,
+                        flags=_re.IGNORECASE,
+                    )
+
+                if not en_changed and not has_english_leak(cached_zh) and not has_prompt_leak(cached_zh):
+                    elapsed_ms = (time.monotonic() - t0) * 1000.0
+                    self._emit_subtitle(
+                        channel=job.channel,
+                        provider=ProviderKind.FINGERPRINT,
+                        original=cached.english,
+                        translation=cached_zh,
+                        metrics=LatencyMetrics(
+                            buf_ms=round(dur_ms, 1),
+                            vad_wait_ms=0.0,
+                            asr_ms=0.0,
+                            translate_ms=0.0,
+                            total_ms=round(elapsed_ms, 1),
+                            cache_hit=True,
+                        ),
+                    )
+                    return
 
         t_asr0 = time.monotonic()
         raw_en = self.recognizer.decode(job.samples_16k, TARGET_SR).strip()

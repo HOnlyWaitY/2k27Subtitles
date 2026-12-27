@@ -15,7 +15,12 @@ pause
 exit /b 1
 
 :run
-%PY_CMD% "%~dp0scripts\bootstrap.py" hud
+set "ARG1=%~1"
+if "%ARG1%"=="" (
+    %PY_CMD% "%~dp0scripts\bootstrap.py" hud
+) else (
+    %PY_CMD% "%~dp0scripts\bootstrap.py" %*
+)
 set "EXIT_CODE=%errorlevel%"
 if not "%EXIT_CODE%"=="0" (
     echo.

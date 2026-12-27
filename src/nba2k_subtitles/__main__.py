@@ -200,9 +200,25 @@ def _cmd_live(cfg: AppConfig, _args: argparse.Namespace) -> int:
 
 
 def _cmd_hud(cfg: AppConfig, cfg_path: Path) -> int:
-    from .ui.hud import run_hud_app
+    try:
+        from .ui.hud import run_hud_app
 
-    return run_hud_app(cfg, cfg_path)
+        return run_hud_app(cfg, cfg_path)
+    except Exception:
+        import traceback
+
+        try:
+            err_dir = project_root() / "logs"
+            err_dir.mkdir(parents=True, exist_ok=True)
+            err_file = err_dir / "startup_error.log"
+            err_file.write_text(
+                f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] HUD startup failed:\n"
+                + traceback.format_exc(),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+        raise
 
 
 def build_parser() -> argparse.ArgumentParser:

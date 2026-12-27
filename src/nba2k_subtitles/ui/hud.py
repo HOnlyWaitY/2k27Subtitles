@@ -45,7 +45,11 @@ def _log_file_path() -> Path:
 def _append_log(level: str, message: str) -> None:
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     line = f"[{ts}] [{level}] {message}"
-    print(line, flush=True)
+    if sys.stdout is not None:
+        try:
+            print(line, flush=True)
+        except Exception:
+            pass
     try:
         with _log_file_path().open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
@@ -908,6 +912,8 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
     quit_action.triggered.connect(_shutdown)
     menu.addAction(quit_action)
 
+    app_icon = _make_tray_icon()
+    app.setWindowIcon(app_icon)
     console = create_match_console_window(
         config=config,
         config_path=config_path,
@@ -915,6 +921,7 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
         on_open_settings=_open_settings,
         on_toggle_drag=_toggle_drag,
         on_request_quit=_shutdown,
+        window_icon=app_icon,
     )
     console_holder.append(console)
 
@@ -942,6 +949,7 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
         short = msg if len(msg) <= 46 else msg[:43] + "..."
         status_action.setText(f"状态：{short}")
         console.set_status_text(msg)
+        console.append_system_log(msg)
         if isinstance(pipeline.primary_provider, LiveAsrSubtitleProvider):
             console.set_connection_state(
                 pipeline.primary_provider.xaudio2_connected,

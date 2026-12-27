@@ -192,6 +192,22 @@ def run_app(py: Path, app_args: list[str]) -> int:
     env = os.environ.copy()
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = str(SRC_DIR) + (os.pathsep + existing_pp if existing_pp else "")
+    env["PYTHONUTF8"] = "1"
+    if sys.platform == "win32" and app_args and app_args[0] == "hud":
+        pyw = py.parent / "pythonw.exe"
+        if pyw.exists():
+            print("[3/3] 正在无终端启动比赛控制台与悬浮字幕...")
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
+                subprocess, "DETACHED_PROCESS", 0x00000008
+            )
+            subprocess.Popen(
+                [str(pyw), "-m", "nba2k_subtitles", *app_args],
+                cwd=str(ROOT),
+                env=env,
+                creationflags=flags,
+                close_fds=True,
+            )
+            return 0
     cmd = [str(py), "-m", "nba2k_subtitles", *app_args]
     print(f"[3/3] 正在启动: nba2k_subtitles {' '.join(app_args)}")
     return subprocess.run(cmd, cwd=str(ROOT), env=env).returncode
@@ -215,11 +231,16 @@ def print_banner() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    setup_only = "--setup-only" in args
+    args = [a for a in args if a != "--setup-only"]
     if not args:
         args = ["hud"]
     print_banner()
     py = ensure_venv()
     install_requirements(py)
+    if setup_only:
+        print("[OK] 运行环境与依赖已准备就绪。")
+        return 0
     return run_app(py, args)
 
 

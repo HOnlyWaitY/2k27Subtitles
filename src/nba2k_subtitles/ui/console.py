@@ -40,6 +40,7 @@ def create_match_console_window(
     on_open_settings: Callable[[], None],
     on_toggle_drag: Callable[[bool], None],
     on_request_quit: Callable[[], None],
+    window_icon=None,
 ):
     """Instantiate and return the PySide6 `MatchConsoleWindow` widget."""
     from PySide6.QtCore import Qt
@@ -61,13 +62,15 @@ def create_match_console_window(
 
         def __init__(self) -> None:
             super().__init__(None)
-            self._filter_mode = "all"  # "all" | "sub" | "pa"
+            self._filter_mode = "all"  # "all" | "sub" | "pa" | "sys"
             self._force_close = False
             self._current_log_path: Path | None = None
 
             self.setWindowTitle("NBA 2K27 比赛控制台 · 单局独立日志与对阵热词")
-            self.resize(840, 620)
-            self.setMinimumSize(720, 500)
+            if window_icon is not None:
+                self.setWindowIcon(window_icon)
+            self.resize(860, 640)
+            self.setMinimumSize(740, 520)
             self.setStyleSheet(
                 """
                 QWidget {
@@ -174,7 +177,7 @@ def create_match_console_window(
             title_lbl.setObjectName("title")
             header.addWidget(title_lbl)
 
-            self.conn_badge = QLabel("● 等待游戏连接（WASAPI 兜底中）")
+            self.conn_badge = QLabel("● 正在初始化本地引擎...")
             self.conn_badge.setStyleSheet(
                 "color: #FCD34D; background-color: rgba(245, 158, 11, 0.14);"
                 "border: 1px solid rgba(245, 158, 11, 0.4); border-radius: 10px;"
@@ -285,7 +288,7 @@ def create_match_console_window(
             log_row.addWidget(open_dir_btn)
             status_lay.addLayout(log_row)
 
-            self.status_line = QLabel("就绪：启动离线 NBA 2K27 即可自动连接纯净干声。")
+            self.status_line = QLabel("正在启动本地引擎，请稍候...")
             self.status_line.setStyleSheet("color: #94A3B8; font-size: 12px;")
             status_lay.addWidget(self.status_line)
 
@@ -299,16 +302,17 @@ def create_match_console_window(
             feed_lay.setSpacing(8)
 
             feed_bar = QHBoxLayout()
-            feed_title = QLabel("本局实时解说词流（关闭此窗口仅隐藏到右下角托盘，不影响悬浮字幕）")
+            feed_title = QLabel("本局实时解说词与运行状态（关闭此窗口仅隐藏到右下角托盘，不影响悬浮字幕）")
             feed_title.setObjectName("sectionTitle")
             feed_bar.addWidget(feed_title)
             feed_bar.addStretch(1)
 
             self.filter_combo = QComboBox()
-            self.filter_combo.setMinimumWidth(110)
-            self.filter_combo.addItem("全部通道", "all")
+            self.filter_combo.setMinimumWidth(120)
+            self.filter_combo.addItem("全部消息", "all")
             self.filter_combo.addItem("仅转播解说 (S8)", "sub")
             self.filter_combo.addItem("仅现场 DJ (S5)", "pa")
+            self.filter_combo.addItem("仅系统状态", "sys")
             self.filter_combo.currentIndexChanged.connect(self._on_filter_changed)
             feed_bar.addWidget(self.filter_combo)
 
@@ -379,6 +383,13 @@ def create_match_console_window(
             if self._current_log_path and self._current_log_path.exists():
                 _open_path_in_os(self._current_log_path)
 
+        def _trim_feed_if_needed(self) -> None:
+            if self.feed.document().blockCount() > 1100:
+                cursor = self.feed.textCursor()
+                cursor.movePosition(QTextCursor.Start)
+                cursor.movePosition(QTextCursor.Down, QTextCursor.KeepAnchor, 200)
+                cursor.removeSelectedText()
+
         def set_connection_state(self, connected: bool, cache_count: int = 0) -> None:
             if connected:
                 self.conn_badge.setText(f"● XAudio2 纯净干声已直连 (S8+S5 · 缓存 {cache_count} 条)")
@@ -397,6 +408,19 @@ def create_match_console_window(
 
         def set_status_text(self, text: str) -> None:
             self.status_line.setText(text)
+
+        def append_system_log(self, text: str) -> None:
+            if self._filter_mode in ("sub", "pa"):
+                return
+            ts = datetime.now().strftime("%H:%M:%S")
+            msg_html = html.escape(text)
+            self.feed.append(
+                f"<span style='color:#64748B;font-family:Consolas,monospace;font-size:11px;'>[{ts}]</span> "
+                f"<span style='color:#34D399;font-weight:600;'>[系统]</span> "
+                f"<span style='color:#CBD5E1;font-size:12px;'>{msg_html}</span>"
+            )
+            self.feed.moveCursor(QTextCursor.End)
+            self._trim_feed_if_needed()
 
         def update_session(self, snap: MatchSessionSnapshot) -> None:
             tag = ""
@@ -420,7 +444,6 @@ def create_match_console_window(
                 self.log_path_lbl.setText(f"单局日志目录：{session_mgr.games_dir}")
                 self.open_log_btn.setEnabled(False)
 
-            # Sync team dropdowns when auto-detection locks in the two playing teams.
             if snap.teams_locked:
                 if snap.home_team:
                     h_idx = self.home_combo.findData(snap.home_team)
@@ -435,6 +458,8 @@ def create_match_console_window(
             if event.is_draft:
                 return
             is_pa = event.channel == SubtitleChannel.PA_DJ
+            if self._filter_mode == "sys":
+                return
             if self._filter_mode == "sub" and is_pa:
                 return
             if self._filter_mode == "pa" and not is_pa:
@@ -452,24 +477,16 @@ def create_match_console_window(
 
             zh_html = html.escape(event.translation or "")
             en_html = html.escape(event.original or "")
-            block = (
-                f"<div style='margin-bottom:6px;'>"
+            # Use QTextEdit.append() so each cue starts on its own clean paragraph block!
+            self.feed.append(
                 f"<span style='color:#64748B;font-family:Consolas,monospace;font-size:11px;'>[{ts}]</span> "
                 f"<span style='color:{ch_color};font-weight:700;'>[{ch_label}]</span> "
                 f"<span style='color:#FAFAFA;font-weight:600;font-size:14px;'>{zh_html}</span> "
                 f"<span style='color:{badge_color};font-size:11px;font-family:Consolas,monospace;'>({badge})</span><br/>"
-                f"<span style='color:#71717A;font-size:12px;margin-left:56px;'>{en_html}</span>"
-                f"</div>"
+                f"<span style='color:#71717A;font-size:12px;'>&nbsp;&nbsp;&nbsp;&nbsp;{en_html}</span>"
             )
             self.feed.moveCursor(QTextCursor.End)
-            self.feed.insertHtml(block)
-            self.feed.moveCursor(QTextCursor.End)
-            # Cap visual scrollback to ~500 blocks to keep memory & UI snappy across 2-hour sessions.
-            if self.feed.document().blockCount() > 1100:
-                cursor = self.feed.textCursor()
-                cursor.movePosition(QTextCursor.Start)
-                cursor.movePosition(QTextCursor.Down, QTextCursor.KeepAnchor, 200)
-                cursor.removeSelectedText()
+            self._trim_feed_if_needed()
 
         def force_close(self) -> None:
             self._force_close = True

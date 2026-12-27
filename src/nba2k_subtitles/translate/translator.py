@@ -29,14 +29,14 @@ _PREFIX_RE = re.compile(r"^(?:译文|中文|翻译|字幕)\s*[:：]\s*")
 SYSTEM_PROMPT = (
     "你是NBA 2K专业中文篮球解说字幕翻译。"
     "将英文篮球解说准确译为自然、地道、简练的单行简体中文。"
-    "规则：1.必须全部使用简体中文，不得夹杂英文单词（除MP、NBA、MVP等极少数专有缩写）；"
-    "2.只译当前句，不要换行、不要解释、不要加引号、不要脑补无关内容；"
-    "3.准确翻译比赛剩余时间、比分差和球员身高。"
+    "规则：1.必须全部使用简体中文，不得夹杂英文单词（除NBA、MVP、DA等极少数专有缩写）；"
+    "2.只译当前句，不要换行、不要解释、不要加引号、不要脑补未出现的上篮/三分/比分；"
+    "3.区分分差与时间：by+数字表示领先分差（如by 10=领先10分），不是剩余秒数。"
 )
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _EN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
 _ALLOWED_EN_ACRONYMS = frozenset(
-    {"MP", "NBA", "MVP", "DPOY", "FMVP", "SGA", "OKC", "KD", "AD", "PJ", "TJ", "JR", "JJ", "CJ", "DJ", "TNT", "ESPN", "LOGO"}
+    {"MP", "NBA", "MVP", "DPOY", "FMVP", "SGA", "OKC", "KD", "AD", "PJ", "TJ", "JR", "JJ", "CJ", "DJ", "DA", "TNT", "ESPN", "LOGO"}
 )
 _PROMPT_LEAK_MARKERS = (
     "请把整句",
@@ -45,7 +45,79 @@ _PROMPT_LEAK_MARKERS = (
     "只输出最终",
     "译成纯简体中文",
     "上面译文夹杂了英文",
+    "残留了英文词",
 )
+
+_WORD_NUMBERS: dict[str, int] = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
+    "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20,
+    "twenty-one": 21, "twenty-two": 22, "twenty-three": 23, "twenty-four": 24, "twenty-five": 25,
+    "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+}
+_LEAD_BY_RE = re.compile(r"^by\s+([a-z0-9-]+)[\.\!\?]?$", re.IGNORECASE)
+_BARE_SCORE_RE = re.compile(r"^(\d{1,3}|[a-z-]+)[\.\!\?]?$", re.IGNORECASE)
+_HERES_ENTITY_RE = re.compile(r"^(?:and\s+)?(?:now\s+)?(?:here'?s|here\s+is)\s+(.+?)[\.\!\?]?$", re.IGNORECASE)
+_CHECKED_IN_RE = re.compile(r"^(?:and\s+)?(?:now\s+)?(.+?)(?:'s|\s+has|\s+is)?\s+check(?:ed)?[-\s]+in[\.\!\?]?$", re.IGNORECASE)
+_POSSESSIVE_ENTITY_RE = re.compile(r"^(.+?)'s[\.\!\?]?$", re.IGNORECASE)
+
+
+def _parse_number_token(token: str) -> int | None:
+    low = token.strip().lower()
+    if low.isdigit():
+        return int(low)
+    return _WORD_NUMBERS.get(low)
+
+
+def lookup_deterministic_translation(text: str, glossary: NbaGlossary) -> str | None:
+    """Zero-latency deterministic rules for short NBA calls that small LLMs frequently misinterpret.
+
+    Handles:
+    - "By 16" / "By seven." -> "领先16分。" (stops LLM guessing "还剩16秒")
+    - Bare PA score readouts ("72.", "Fifty") -> "72分" / "50分" (stops "剩余时间72秒")
+    - "Here's O'Neal." / "Now here's Rush." -> "奥尼尔持球。" (stops hallucinated "上篮得分")
+    - "O'Neal's check-in" / "MP's checked in." -> "奥尼尔替补上场。"
+    - "MP's" / "O'Neal's" -> "黄宗佳的" / "奥尼尔的"
+    """
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+
+    m_lead = _LEAD_BY_RE.match(cleaned)
+    if m_lead:
+        num = _parse_number_token(m_lead.group(1))
+        if num is not None and 1 <= num <= 60:
+            return f"领先{num}分。"
+
+    m_score = _BARE_SCORE_RE.match(cleaned)
+    if m_score:
+        tok = m_score.group(1)
+        # Skip single-word basketball calls like "Three" (handled by catchphrases: "三分命中！")
+        if tok.lower() not in ("one", "two", "three"):
+            num = _parse_number_token(tok)
+            if num is not None and 4 <= num <= 199:
+                return f"{num}分。"
+
+    m_heres = _HERES_ENTITY_RE.match(cleaned)
+    if m_heres:
+        who = glossary.lookup_exact_entity(m_heres.group(1))
+        if who:
+            return f"{who}持球。"
+
+    m_check = _CHECKED_IN_RE.match(cleaned)
+    if m_check:
+        who = glossary.lookup_exact_entity(m_check.group(1))
+        if who:
+            return f"{who}替补上场。"
+
+    m_poss = _POSSESSIVE_ENTITY_RE.match(cleaned)
+    if m_poss:
+        who = glossary.lookup_exact_entity(m_poss.group(1))
+        if who:
+            return f"{who}的"
+
+    return None
 
 
 def _has_chinese(text: str) -> bool:
@@ -59,19 +131,27 @@ def has_prompt_leak(text: str) -> bool:
     return any(marker in text for marker in _PROMPT_LEAK_MARKERS)
 
 
+def find_leaked_english_words(text: str) -> list[str]:
+    """Return list of untranslated English words leaked into Chinese output."""
+    if not text.strip():
+        return []
+    leaks: list[str] = []
+    for word in _EN_WORD_RE.findall(text):
+        if word.upper() in _ALLOWED_EN_ACRONYMS:
+            continue
+        if len(word) >= 3 or word.islower():
+            if word not in leaks:
+                leaks.append(word)
+    return leaks
+
+
 def has_english_leak(text: str) -> bool:
     """Return True if output has no Chinese OR leaks untranslated English words like 'trailed'/'unreal'."""
     if not text.strip():
         return False
     if not _has_chinese(text):
         return True
-    for word in _EN_WORD_RE.findall(text):
-        if word.upper() in _ALLOWED_EN_ACRONYMS:
-            continue
-        # Any 3+ letter English word or 2+ letter lowercase word mixed into Chinese is a leak.
-        if len(word) >= 3 or word.islower():
-            return True
-    return False
+    return bool(find_leaked_english_words(text))
 
 
 def _is_localhost_url(url: str) -> bool:
@@ -154,6 +234,14 @@ class NbaTranslator:
             while len(self._cache) > self.config.cache_size:
                 self._cache.popitem(last=False)
 
+    def _apply_mycareer_zh(self, zh: str) -> str:
+        """Consistently enforce the user's custom Chinese MyCareer name (e.g. MP -> 黄宗佳)."""
+        en = self.glossary.config.mycareer_name_en.strip()
+        target_zh = self.glossary.config.mycareer_name_zh.strip()
+        if not zh or not en or not target_zh or en.lower() == target_zh.lower():
+            return zh
+        return re.sub(rf"(?<![A-Za-z0-9]){re.escape(en)}(?![A-Za-z0-9])", target_zh, zh, flags=re.IGNORECASE)
+
     def build_messages(self, english_text: str, *, force_chinese: bool = False) -> list[dict[str, str]]:
         """Keep system prompt 100% static for KV-cache hit; attach compact matched terms to user msg."""
         user_parts: list[str] = []
@@ -171,15 +259,19 @@ class NbaTranslator:
         ]
 
     def build_rewrite_messages(self, english_text: str, leaky_draft: str) -> list[dict[str, str]]:
-        """Two-turn self-correction prompt asking the model to replace leaked English words."""
+        """Two-turn self-correction naming the exact leaked English words so Qwen replaces all of them."""
         base = self.build_messages(english_text, force_chinese=False)
         base.append({"role": "assistant", "content": leaky_draft})
-        base.append(
-            {
-                "role": "user",
-                "content": "请把上面译文中夹杂的英文词全部改写为自然简体中文，不要留英文，只输出最终单行中文。",
-            }
-        )
+        leaks = find_leaked_english_words(leaky_draft)
+        if leaks:
+            bad_list = "、".join(leaks[:4])
+            prompt = (
+                f"上面译文中夹杂了英文词（{bad_list}），"
+                "请把这些英文词全部改写为自然简体中文，严禁保留英文字母，只输出最终单行中文。"
+            )
+        else:
+            prompt = "请把上面译文中夹杂的英文词全部改写为自然简体中文，不要留英文，只输出最终单行中文。"
+        base.append({"role": "user", "content": prompt})
         return base
 
     def _query_llm(self, messages: list[dict[str, str]], *, temperature: float = 0.1) -> str:
@@ -215,13 +307,19 @@ class NbaTranslator:
                 self._recent_en.append(corrected)
             return instant, (time.perf_counter() - t0) * 1000.0, True
 
-        # 1b. Zero-latency exact player/team/entity bypass ("MP", "LeBron James", "Cleveland Cavaliers", etc.)
-        # Prevents LLM hallucinations and prompt echoes on bare PA/DJ player announcements.
+        # 1b. Zero-latency exact player/team/entity bypass ("MP", "LeBron James", "Cleveland Cavaliers", etc.).
         entity = self.glossary.lookup_exact_entity(corrected)
         if entity is not None:
             if self.config.context_turns > 0:
                 self._recent_en.append(corrected)
             return entity, (time.perf_counter() - t0) * 1000.0, True
+
+        # 1c. Zero-latency deterministic NBA patterns ("By 16", "Here's O'Neal.", "72.", "O'Neal's check-in").
+        det = lookup_deterministic_translation(corrected, self.glossary)
+        if det is not None:
+            if self.config.context_turns > 0:
+                self._recent_en.append(corrected)
+            return det, (time.perf_counter() - t0) * 1000.0, True
 
         # 2. LRU translation cache for repeated 2K lines.
         cache_key = normalize_phrase(corrected)
@@ -229,15 +327,16 @@ class NbaTranslator:
         if cached is not None:
             if self.config.context_turns > 0:
                 self._recent_en.append(corrected)
-            return cached, (time.perf_counter() - t0) * 1000.0, True
+            return self._apply_mycareer_zh(cached), (time.perf_counter() - t0) * 1000.0, True
 
-        # 3. Query local llama-server; rewrite via 2-turn self-correction if English leaks.
+        # 3. Query local llama-server; rewrite via targeted 2-turn self-correction if English leaks.
         zh = self._query_llm(self.build_messages(corrected, force_chinese=False), temperature=0.1)
         if zh and (has_english_leak(zh) or has_prompt_leak(zh)):
             retry_zh = self._query_llm(self.build_rewrite_messages(corrected, zh), temperature=0.25)
             if retry_zh and _has_chinese(retry_zh) and not has_prompt_leak(retry_zh):
                 if not has_english_leak(retry_zh) or not _has_chinese(zh) or has_prompt_leak(zh):
                     zh = retry_zh
+        zh = self._apply_mycareer_zh(zh)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         if zh:

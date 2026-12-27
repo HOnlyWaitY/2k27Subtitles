@@ -381,11 +381,11 @@ def test_dry_stem_cache_auto_heals_stale_leaky_entries(tmp_path: Path) -> None:
         48000,
     )
     ex_h, norm_h = compute_dry_stem_hashes(pcm_16k)
-    # Seed a corrupted v0.2.1 cache row
-    cache.store(ex_h, norm_h, "commentary", 750, "Here's Rodmanovich.", "罗德曼ovich来了")
+    # Seed a corrupted v0.2.1 cache row (non-deterministic sentence with English leak)
+    cache.store(ex_h, norm_h, "commentary", 750, "This kind of effort is amazing.", "这种拼劲真是 amazing。")
 
-    asr = _CountingAsr(["Here's Rodmanovich."])
-    trans = _CountingTranslator({"Here's Radmanovic.": "拉德马诺维奇持球。"})
+    asr = _CountingAsr(["This kind of effort is amazing."])
+    trans = _CountingTranslator({"This kind of effort is amazing.": "这种拼劲太惊人了。"})
     proc = DryStemSessionProcessor(
         audio_config=AudioConfig(enable_pa_channel=True, enable_dry_stem_cache=True),
         recognizer=asr,
@@ -403,7 +403,7 @@ def test_dry_stem_cache_auto_heals_stale_leaky_entries(tmp_path: Path) -> None:
 
     assert len(events) == 1
     assert events[0].provider == ProviderKind.XAUDIO2_DRY
-    assert events[0].translation == "拉德马诺维奇持球。"
+    assert events[0].translation == "这种拼劲太惊人了。"
 
     # Subsequent replay hits the newly healed SQLite row in 0ms!
     proc.handle_packet(MSG_AUDIO_CHUNK, CH_COMMENTARY, FLAG_EOS, 702, 48000, pcm)
@@ -413,13 +413,14 @@ def test_dry_stem_cache_auto_heals_stale_leaky_entries(tmp_path: Path) -> None:
 
     assert len(events) == 2
     assert events[1].provider == ProviderKind.FINGERPRINT
-    assert events[1].translation == "拉德马诺维奇持球。"
+    assert events[1].translation == "这种拼劲太惊人了。"
     assert asr.calls == 1
     proc.stop(drain=True)
     cache.close()
 
 
 def test_exact_entity_bypass_prevents_pa_hallucination_and_prompt_leak() -> None:
+    import json
     import httpx
     from nba2k_subtitles.config import TranslationConfig
     from nba2k_subtitles.translate.translator import NbaTranslator
@@ -428,9 +429,10 @@ def test_exact_entity_bypass_prevents_pa_hallucination_and_prompt_leak() -> None
 
     def _handler(req: httpx.Request) -> httpx.Response:
         llm_calls[0] += 1
-        body = req.read().decode("utf-8")
-        # First call leaks English, second call (2-turn rewrite) returns clean Chinese
-        if "上面译文中夹杂的英文词" in body:
+        data = json.loads(req.read().decode("utf-8"))
+        last_msg = data["messages"][-1]["content"]
+        # First call leaks English, second call (targeted 2-turn rewrite naming 'amazing') returns clean Chinese
+        if "夹杂了英文词（amazing）" in last_msg:
             return httpx.Response(200, json={"choices": [{"message": {"content": "这种拼劲真是太惊人了。"}}]})
         return httpx.Response(200, json={"choices": [{"message": {"content": "这种拼劲真是 amazing。"}}]})
 
@@ -448,11 +450,93 @@ def test_exact_entity_bypass_prevents_pa_hallucination_and_prompt_leak() -> None
     assert (zh_z, hit_z) == ("扎伊德鲁纳斯·伊尔戈斯卡斯", True)
     assert llm_calls[0] == 0
 
-    # Sentence with English leak triggers 2-turn rewrite and returns clean Chinese
+    # Sentence with English leak triggers 2-turn targeted rewrite naming the exact leaked word
     zh_clean, _, hit_clean = tr.translate("This kind of effort is amazing.")
     assert zh_clean == "这种拼劲真是太惊人了。"
     assert hit_clean is False
     assert llm_calls[0] == 2
+
+
+def test_v031_deterministic_lead_score_heres_mycareer_and_smart_cache_heal(tmp_path: Path) -> None:
+    import httpx
+    from nba2k_subtitles.cache.dry_stem_cache import compute_dry_stem_hashes
+    from nba2k_subtitles.config import TranslationConfig
+    from nba2k_subtitles.translate.translator import NbaTranslator
+
+    g = _make_glossary()
+    g.set_mycareer_name("MP", "黄宗佳")
+
+    # Lakers/Cavs phonetic fixes
+    assert g.correct_asr_text("Past the shack.") == "pass to Shaq."
+    assert g.correct_asr_text("O'Neill with the steel!") == "O'Neal with the steal!"
+    assert g.correct_asr_text("Fourteen foul.") == "fourth team foul."
+    assert g.correct_asr_text("Gicks to Bryant.") == "kicks to Bryant."
+    assert g.correct_asr_text("One for foreshooting.") == "One for four shooting."
+
+    llm_calls = [0]
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        llm_calls[0] += 1
+        # Simulate LLM returning raw "MP" despite custom MyCareer name -> must be replaced to 黄宗佳!
+        return httpx.Response(200, json={"choices": [{"message": {"content": "MP完成暴力封盖！"}}]})
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    tr = NbaTranslator("http://127.0.0.1:9999/v1", TranslationConfig(), g, client=client)
+
+    # Zero-latency deterministic NBA patterns (0 LLM calls!)
+    assert tr.translate("By 16")[0] == "领先16分。"
+    assert tr.translate("By seven.")[0] == "领先7分。"
+    assert tr.translate("72.")[0] == "72分。"
+    assert tr.translate("Fifty")[0] == "50分。"
+    assert tr.translate("Here's Sheck.")[0] == "奥尼尔持球。"
+    assert tr.translate("Here's Rush.")[0] == "拉什持球。"
+    assert tr.translate("O'Neill's check-in")[0] == "奥尼尔替补上场。"
+    assert tr.translate("MPs")[0] == "黄宗佳的"
+    assert tr.translate("Fourteen foul.")[0] == "全队第4次犯规。"
+    assert llm_calls[0] == 0
+
+    # Custom MyCareer name consistently enforced on LLM output
+    zh_blk, _, _ = tr.translate("And the rejection by MP!")
+    assert zh_blk == "黄宗佳完成暴力封盖！"
+    assert llm_calls[0] == 1
+
+    # Smart DryStemCache auto-heal: poisoned "MPs"->"秒" and "By 16"->"还剩16秒" heal in 0ms with 0 ASR/LLM calls!
+    cache = DryStemCache(tmp_path / "smart_heal.sqlite3")
+    pcm_mps = _pcm16_48k_tone(310.0, 0.55, amp=0.55)
+    pcm_by16 = _pcm16_48k_tone(420.0, 0.55, amp=0.55)
+    for raw_pcm, old_en, old_zh in (
+        (pcm_mps, "MPs", "秒"),
+        (pcm_by16, "By 16", "还剩16秒"),
+    ):
+        arr16, _ = resample_mono_to_16k(
+            np.frombuffer(raw_pcm, dtype="<i2").astype(np.float32) / 32768.0, 48000
+        )
+        eh, nh = compute_dry_stem_hashes(arr16)
+        cache.store(eh, nh, "commentary", 550, old_en, old_zh)
+
+    asr = _CountingAsr(["SHOULD_NOT_RUN"])
+    mock_tr = _CountingTranslator({})
+    proc = DryStemSessionProcessor(
+        audio_config=AudioConfig(enable_pa_channel=True, enable_dry_stem_cache=True),
+        recognizer=asr,
+        translator=mock_tr,
+        glossary=g,
+        cache=cache,
+    )
+    events: list[SubtitleEvent] = []
+    proc.start(on_subtitle=events.append)
+    proc.handle_packet(MSG_AUDIO_CHUNK, CH_COMMENTARY, FLAG_EOS, 801, 48000, pcm_mps)
+    proc.handle_packet(MSG_AUDIO_CHUNK, CH_COMMENTARY, FLAG_EOS, 802, 48000, pcm_by16)
+
+    deadline = time.monotonic() + 2.0
+    while len(events) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    assert [e.translation for e in events] == ["黄宗佳的", "领先16分。"]
+    assert asr.calls == 0
+    assert mock_tr.calls == 0
+    proc.stop(drain=True)
+    cache.close()
 
 
 def test_hybrid_arbiter_dual_channel_and_xaudio2_priority() -> None:

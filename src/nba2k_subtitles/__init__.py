@@ -1,3 +1,3 @@
 """NBA 2K27 low-latency local Chinese commentary subtitles."""
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
