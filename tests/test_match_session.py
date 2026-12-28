@@ -214,3 +214,64 @@ def test_auto_match_detection_renames_log_and_rolls_over_next_game(tmp_path: Pat
     # Verify 2 distinct game log files exist on disk
     all_logs = list((tmp_path / "games").glob("*.log"))
     assert len(all_logs) == 2
+
+
+def test_end_match_resets_to_auto_detect_for_game2(tmp_path: Path) -> None:
+    """Clicking '结束本局' must clear locked teams so Game 2 returns cleanly to auto-detect."""
+    cfg = AppConfig()
+    cfg.hud.auto_match_session = True
+    g = _make_glossary()
+    team_updates: list[list[str]] = []
+    mgr = MatchSessionManager(
+        cfg,
+        g,
+        games_dir=tmp_path / "games",
+        on_teams_changed=team_updates.append,
+    )
+
+    # Game 1: Lakers @ Cavaliers locked manually
+    snap1 = mgr.start_match(home_team="CLE", away_team="LAL", source="manual")
+    assert snap1.active is True
+    assert snap1.teams_locked is True
+    assert snap1.game_seq == 1
+    assert g.config.active_teams == ["CLE", "LAL"]
+
+    # User clicks "结束本局"
+    ended = mgr.end_match(reason="控制台手动结束")
+    assert ended.active is False
+    assert ended.teams_locked is False
+    assert ended.home_team == ""
+    assert ended.away_team == ""
+    assert ended.matchup_title == "未开始（开打后自动新建单局日志）"
+    assert g.config.active_teams == []
+    assert ended.log_path == snap1.log_path  # Still allows opening the finished log!
+    assert team_updates[-1] == []
+
+    # Game 2 starts automatically with brand-new teams (Pistons vs Magic)
+    mgr.record_event(
+        SubtitleEvent(
+            utterance_id=201,
+            original="Piston fans, welcome to the Palace!",
+            translation="活塞球迷，欢迎来到奥本山宫殿！",
+            provider=ProviderKind.XAUDIO2_DRY,
+            channel=SubtitleChannel.PA_DJ,
+        )
+    )
+    mgr.record_event(
+        SubtitleEvent(
+            utterance_id=202,
+            original="In this game, we'll see the Orlando Magic taking on the Detroit Pistons.",
+            translation="本场比赛由奥兰多魔术客场挑战底特律活塞。",
+            provider=ProviderKind.XAUDIO2_DRY,
+            channel=SubtitleChannel.COMMENTARY,
+        )
+    )
+    snap2 = mgr.snapshot()
+    assert snap2.active is True
+    assert snap2.game_seq == 2
+    assert snap2.teams_locked is True
+    assert snap2.home_team == "DET"
+    assert snap2.away_team == "ORL"
+    assert snap2.log_path is not None and snap2.log_path != snap1.log_path
+    assert "魔术_vs_活塞" in snap2.log_path.name
+

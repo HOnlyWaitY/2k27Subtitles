@@ -324,10 +324,12 @@ def create_match_console_window(
             self.feed = QTextEdit()
             self.feed.setObjectName("feed")
             self.feed.setReadOnly(True)
+            self.feed.document().setMaximumBlockCount(250)
             feed_lay.addWidget(self.feed, stretch=1)
 
             root.addWidget(feed_card, stretch=1)
 
+            self._seen_game_seq = 0
             self.populate_teams()
             self.update_session(session_mgr.snapshot())
 
@@ -383,13 +385,6 @@ def create_match_console_window(
             if self._current_log_path and self._current_log_path.exists():
                 _open_path_in_os(self._current_log_path)
 
-        def _trim_feed_if_needed(self) -> None:
-            if self.feed.document().blockCount() > 1100:
-                cursor = self.feed.textCursor()
-                cursor.movePosition(QTextCursor.Start)
-                cursor.movePosition(QTextCursor.Down, QTextCursor.KeepAnchor, 200)
-                cursor.removeSelectedText()
-
         def set_connection_state(self, connected: bool, cache_count: int = 0) -> None:
             if connected:
                 self.conn_badge.setText(f"● XAudio2 纯净干声已直连 (S8+S5 · 缓存 {cache_count} 条)")
@@ -420,9 +415,15 @@ def create_match_console_window(
                 f"<span style='color:#CBD5E1;font-size:12px;'>{msg_html}</span>"
             )
             self.feed.moveCursor(QTextCursor.End)
-            self._trim_feed_if_needed()
 
         def update_session(self, snap: MatchSessionSnapshot) -> None:
+            if snap.active and snap.game_seq > 0 and snap.game_seq != self._seen_game_seq:
+                self._seen_game_seq = snap.game_seq
+                self.feed.clear()
+                self.append_system_log(
+                    f"已开启第 {snap.game_seq} 局单局记录（{snap.matchup_title}）"
+                )
+
             tag = ""
             if snap.active:
                 tag = " [手动]" if snap.source == "manual" else (" [自动已锁定]" if snap.teams_locked else " [自动识别中]")
@@ -438,13 +439,24 @@ def create_match_console_window(
 
             self._current_log_path = snap.log_path
             if snap.log_path is not None:
-                self.log_path_lbl.setText(f"当前单局日志：{snap.log_path}")
+                prefix = "当前单局日志：" if snap.active else "上一局已保存日志："
+                self.log_path_lbl.setText(f"{prefix}{snap.log_path}")
                 self.open_log_btn.setEnabled(True)
             else:
                 self.log_path_lbl.setText(f"单局日志目录：{session_mgr.games_dir}")
                 self.open_log_btn.setEnabled(False)
 
-            if snap.teams_locked:
+            if not snap.active:
+                # Reset team selectors back to auto-detect so Game 2 starts fresh cleanly.
+                if self.home_combo.currentIndex() != 0:
+                    self.home_combo.blockSignals(True)
+                    self.home_combo.setCurrentIndex(0)
+                    self.home_combo.blockSignals(False)
+                if self.away_combo.currentIndex() != 0:
+                    self.away_combo.blockSignals(True)
+                    self.away_combo.setCurrentIndex(0)
+                    self.away_combo.blockSignals(False)
+            elif snap.teams_locked:
                 if snap.home_team:
                     h_idx = self.home_combo.findData(snap.home_team)
                     if h_idx >= 0 and self.home_combo.currentIndex() != h_idx:
@@ -486,7 +498,6 @@ def create_match_console_window(
                 f"<span style='color:#71717A;font-size:12px;'>&nbsp;&nbsp;&nbsp;&nbsp;{en_html}</span>"
             )
             self.feed.moveCursor(QTextCursor.End)
-            self._trim_feed_if_needed()
 
         def force_close(self) -> None:
             self._force_close = True

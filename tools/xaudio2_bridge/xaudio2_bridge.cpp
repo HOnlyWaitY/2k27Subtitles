@@ -215,9 +215,60 @@ struct TrackedVoice {
 
 constexpr int kMaxSubmixes = 128;
 constexpr int kMaxTrackedVoices = 256;
+constexpr int kFastTargetSlots = 32;
 
 SubmixInfo g_submixes[kMaxSubmixes];
 TrackedVoice g_voices[kMaxTrackedVoices];
+
+// Lock-free active S8/S5 pointer table so Hook_SrcSubmitSourceBuffer skips g_stateLock
+// for 99.5%+ of game audio buffers (crowd, sneakers, music, UI SFX).
+std::atomic<uintptr_t> g_fastTargetPtrs[kFastTargetSlots] = {};
+std::atomic<uint32_t> g_fastTargetCount{0};
+
+void FastTargetAddLocked(IXAudio2Voice* ptr) {
+    if (!ptr) return;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    for (int i = 0; i < kFastTargetSlots; ++i) {
+        if (g_fastTargetPtrs[i].load(std::memory_order_relaxed) == addr) {
+            return;
+        }
+    }
+    for (int i = 0; i < kFastTargetSlots; ++i) {
+        if (g_fastTargetPtrs[i].load(std::memory_order_relaxed) == 0) {
+            g_fastTargetPtrs[i].store(addr, std::memory_order_release);
+            break;
+        }
+    }
+    g_fastTargetCount.fetch_add(1, std::memory_order_release);
+}
+
+void FastTargetRemoveLocked(IXAudio2Voice* ptr) {
+    if (!ptr) return;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    for (int i = 0; i < kFastTargetSlots; ++i) {
+        if (g_fastTargetPtrs[i].load(std::memory_order_relaxed) == addr) {
+            g_fastTargetPtrs[i].store(0, std::memory_order_release);
+            break;
+        }
+    }
+    uint32_t cur = g_fastTargetCount.load(std::memory_order_relaxed);
+    if (cur > 0) {
+        g_fastTargetCount.fetch_sub(1, std::memory_order_release);
+    }
+}
+
+inline bool FastTargetMaybeMatch(IXAudio2Voice* ptr) {
+    uint32_t cnt = g_fastTargetCount.load(std::memory_order_acquire);
+    if (cnt == 0) return false;
+    if (cnt > static_cast<uint32_t>(kFastTargetSlots)) return true; // Overflow safety fallback
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    for (int i = 0; i < kFastTargetSlots; ++i) {
+        if (g_fastTargetPtrs[i].load(std::memory_order_acquire) == addr) {
+            return true;
+        }
+    }
+    return false;
+}
 
 uint32_t g_nextSubmixId = 1;
 uint32_t g_nextVoiceId = 1;
@@ -276,7 +327,7 @@ void InitLogAndEnvLocked() {
     }
 
     if (g_logFile) {
-        LogLine("NBA 2K27 XAudio2.9 Dry-Stem Bridge v0.2.1 attached (commOverride=%u paOverride=%u)",
+        LogLine("NBA 2K27 XAudio2.9 Dry-Stem Bridge v0.3.2 attached (commOverride=%u paOverride=%u)",
                 g_overrideCommSubmix, g_overridePaSubmix);
     }
 }
@@ -359,6 +410,7 @@ bool WriteAllToPipe(HANDLE pipe, const uint8_t* buf, uint32_t len) {
 
 DWORD WINAPI PipeWriterThreadProc(LPVOID) {
     uint8_t chunk[65536];
+    bool loggedAccessDenied = false;
 
     while (!g_stopWriter.load(std::memory_order_relaxed)) {
         HANDLE pipe = CreateFileW(
@@ -371,9 +423,17 @@ DWORD WINAPI PipeWriterThreadProc(LPVOID) {
             nullptr);
 
         if (pipe == INVALID_HANDLE_VALUE) {
-            Sleep(500);
+            DWORD err = GetLastError();
+            if (err == ERROR_ACCESS_DENIED && !loggedAccessDenied) {
+                loggedAccessDenied = true;
+                EnterCriticalSection(&g_stateLock);
+                LogLine("WARN: CreateFileW pipe returned ERROR_ACCESS_DENIED (elevation mismatch?)");
+                LeaveCriticalSection(&g_stateLock);
+            }
+            Sleep(350);
             continue;
         }
+        loggedAccessDenied = false;
 
         // Fresh connection: clear stale queued audio and send HELLO
         EnterCriticalSection(&g_ringLock);
@@ -524,9 +584,16 @@ HRESULT STDMETHODCALLTYPE Hook_SrcSetOutputVoices(IXAudio2Voice* This, const XAU
         EnterCriticalSection(&g_stateLock);
         TrackedVoice* tv = FindTrackedVoiceLocked(This);
         if (tv) {
+            uint8_t oldCh = tv->channel;
             uint32_t newTarget = FirstSendSubmixIdLocked(pSendList);
             SubmixInfo* sm = FindSubmixByIdLocked(newTarget);
-            tv->channel = sm ? sm->mappedChannel : static_cast<uint8_t>(CH_NONE);
+            uint8_t newCh = sm ? sm->mappedChannel : static_cast<uint8_t>(CH_NONE);
+            tv->channel = newCh;
+            if (oldCh == CH_NONE && newCh != CH_NONE) {
+                FastTargetAddLocked(This);
+            } else if (oldCh != CH_NONE && newCh == CH_NONE) {
+                FastTargetRemoveLocked(This);
+            }
         }
         LeaveCriticalSection(&g_stateLock);
     }
@@ -538,7 +605,8 @@ HRESULT STDMETHODCALLTYPE Hook_SrcStart(IXAudio2SourceVoice* This, UINT32 Flags,
     auto orig = reinterpret_cast<PfnStartVoice>(g_hkSrcStart.find(vtbl));
     HRESULT hr = orig ? orig(This, Flags, OperationSet) : E_FAIL;
 
-    if (SUCCEEDED(hr) && g_pipeConnected.load(std::memory_order_relaxed) && g_locksReady) {
+    if (SUCCEEDED(hr) && g_pipeConnected.load(std::memory_order_relaxed) &&
+        g_locksReady && FastTargetMaybeMatch(This)) {
         uint8_t ch = CH_NONE;
         uint32_t vid = 0;
         uint32_t sr = 0;
@@ -570,9 +638,10 @@ HRESULT STDMETHODCALLTYPE Hook_SrcSubmitSourceBuffer(
     void** vtbl = *reinterpret_cast<void***>(This);
     auto orig = reinterpret_cast<PfnSubmitSourceBuffer>(g_hkSrcSubmitSourceBuffer.find(vtbl));
 
-    // Fast path when subtitle app is not connected: zero locking, zero copying.
+    // Lock-free fast path: skip g_stateLock when disconnected OR for all non-S8/S5 voices (99.5%+ of game SFX).
     if (g_pipeConnected.load(std::memory_order_relaxed) &&
-        pBuffer && pBuffer->pAudioData && pBuffer->AudioBytes > 0 && g_locksReady) {
+        pBuffer && pBuffer->pAudioData && pBuffer->AudioBytes > 0 &&
+        g_locksReady && FastTargetMaybeMatch(This)) {
         uint8_t ch = CH_NONE;
         uint32_t vid = 0;
         uint32_t sr = 0;
@@ -641,6 +710,9 @@ void STDMETHODCALLTYPE Hook_SrcDestroyVoice(IXAudio2Voice* This) {
             vid = tv->voiceId;
             sr = tv->sampleRate;
             hadCreate = tv->notifiedCreate;
+            if (ch != CH_NONE) {
+                FastTargetRemoveLocked(This);
+            }
             tv->alive = false;
             tv->ptr = nullptr;
         }
@@ -708,6 +780,9 @@ HRESULT STDMETHODCALLTYPE Hook_CreateSourceVoice(
                 tv.sampleRate = pSourceFormat->nSamplesPerSec;
                 tv.notifiedCreate = false;
                 tv.notifiedStart = false;
+                if (ch != CH_NONE) {
+                    FastTargetAddLocked(svPtr);
+                }
             }
         }
         LeaveCriticalSection(&g_stateLock);

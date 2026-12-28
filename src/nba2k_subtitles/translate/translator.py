@@ -217,6 +217,7 @@ class NbaTranslator:
         self._cache: OrderedDict[str, str] = OrderedDict()
         self._recent_en: deque[str] = deque(maxlen=max(1, config.context_turns))
         self._lock = threading.Lock()
+        self._http_lock = threading.Lock()
 
     def _cache_get(self, key: str) -> str | None:
         with self._lock:
@@ -288,9 +289,10 @@ class NbaTranslator:
         if self.config.api_key:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
 
-        resp = self._client.post(f"{self.base_url}/chat/completions", json=payload, headers=headers)
-        resp.raise_for_status()
-        data = resp.json()
+        with self._http_lock:
+            resp = self._client.post(f"{self.base_url}/chat/completions", json=payload, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
         return clean_translation_output(str(data["choices"][0]["message"]["content"]))
 
     def translate(self, english_text: str) -> tuple[str, float, bool]:

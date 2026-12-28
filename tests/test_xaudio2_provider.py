@@ -610,3 +610,78 @@ def test_web_overlay_routes_pa_channel_and_respects_toggle() -> None:
         )
     )
     assert q.empty()
+
+
+def test_dry_stem_stale_drop_smart_eviction_and_timeout_hint() -> None:
+    """DryStemSessionProcessor must drop stale backlog, evict oldest PA before live commentary, and report timeouts."""
+    from nba2k_subtitles.config import AppConfig
+
+    statuses: list[str] = []
+    events: list[SubtitleEvent] = []
+    glossary = NbaGlossary(AppConfig().resolved_glossary_path())
+
+    class _SlowTimeoutTranslator:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def translate(self, english_text: str) -> tuple[str, float, bool]:
+            self.calls += 1
+            if self.calls == 1:
+                time.sleep(0.18)
+                raise TimeoutError("The read operation timed out")
+            return f"译:{english_text}", 10.0, False
+
+        def close(self) -> None:
+            pass
+
+    rec = _CountingAsr(["First timeout clip", "Old stale clip", "Fresh live clip"])
+    tr = _SlowTimeoutTranslator()
+    proc = DryStemSessionProcessor(
+        audio_config=AudioConfig(enable_dry_stem_cache=False),
+        recognizer=rec,
+        translator=tr,
+        glossary=glossary,
+        cache=None,
+        stale_drop_ms=100,
+        max_queue_size=3,
+    )
+    proc.start(on_subtitle=events.append, on_status=statuses.append)
+    try:
+        # Clip 1 starts translating and blocks 180ms then raises TimeoutError
+        tone = _pcm16_48k_tone(420.0, 0.5)
+        proc.handle_packet(MSG_AUDIO_CHUNK, CH_COMMENTARY, FLAG_EOS, 1, 48000, tone, now=1.0)
+        time.sleep(0.03)
+        # Clip 2 arrives while Clip 1 is blocked; by the time Clip 1 finishes (>150ms), Clip 2 is stale (>100ms)!
+        proc.handle_packet(MSG_AUDIO_CHUNK, CH_PA_DJ, FLAG_EOS, 2, 48000, tone, now=1.03)
+        time.sleep(0.24)
+        # Clip 3 arrives fresh after timeout clears -> must succeed immediately without snowball lag!
+        proc.handle_packet(MSG_AUDIO_CHUNK, CH_COMMENTARY, FLAG_EOS, 3, 48000, tone, now=1.30)
+        time.sleep(0.12)
+    finally:
+        proc.stop(drain=True)
+
+    assert proc.dropped_stale >= 1
+    assert any("翻译超时" in s and "GPU" in s for s in statuses)
+    assert len(events) == 1
+    assert events[0].channel == SubtitleChannel.COMMENTARY
+
+    # Verify smart overflow eviction drops oldest PA_DJ before live commentary when queue is full.
+    proc2 = DryStemSessionProcessor(
+        audio_config=AudioConfig(enable_dry_stem_cache=False),
+        recognizer=rec,
+        translator=tr,
+        glossary=glossary,
+        cache=None,
+        stale_drop_ms=5000,
+        max_queue_size=2,
+    )
+    sample_16k = np.full(8000, 0.2, dtype=np.float32)
+    with proc2._lock:
+        proc2._enqueue_job_locked(10, SubtitleChannel.COMMENTARY, sample_16k, False, 1.0)
+        proc2._enqueue_job_locked(11, SubtitleChannel.PA_DJ, sample_16k, False, 1.1)
+        # Third job overflows max_queue_size=2 -> MUST evict PA_DJ (voice 11), keeping both COMMENTARY jobs!
+        proc2._enqueue_job_locked(12, SubtitleChannel.COMMENTARY, sample_16k, False, 1.2)
+    assert proc2.dropped_overflow == 1
+    remaining_ids = [j.voice_id for j in proc2._pending_jobs]
+    assert remaining_ids == [10, 12]
+

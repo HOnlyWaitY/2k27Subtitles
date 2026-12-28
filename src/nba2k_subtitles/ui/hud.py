@@ -78,8 +78,23 @@ def _apply_win32_click_through(hwnd: int, click_through: bool) -> None:
         pass
 
 
+def _set_below_normal_priority() -> None:
+    """Lower Windows process priority so ASR/GUI work never preempts NBA 2K27 render threads."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+        kernel32 = ctypes.windll.kernel32
+        kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS)
+    except Exception:
+        pass
+
+
 def run_hud_app(config: AppConfig, config_path: Path) -> int:
     """Launch the PySide6 dual-lane floating HUD, system tray, and live subtitle pipeline."""
+    _set_below_normal_priority()
     from PySide6.QtCore import (
         QEasingCurve,
         QObject,
@@ -514,6 +529,8 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             self.dir_changed = False
             self._orig_source_mode = cfg.audio.source_mode
             self._orig_dry_cache = cfg.audio.enable_dry_stem_cache
+            self._orig_model_preset = cfg.translation.model_preset
+            self._orig_gpu_layers = int(cfg.translation.gpu_layers)
             self.setWindowTitle("NBA 2K27 实时字幕设置")
             self.setMinimumWidth(540)
 
@@ -615,6 +632,14 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
                 self.model_combo.setCurrentIndex(m_idx)
             form.addRow("本地翻译模型:", self.model_combo)
 
+            self.gpu_layers_spin = QSpinBox()
+            self.gpu_layers_spin.setRange(0, 99)
+            self.gpu_layers_spin.setValue(max(0, min(99, int(cfg.translation.gpu_layers))))
+            self.gpu_layers_spin.setToolTip(
+                "99 = 全部放显卡（默认最快）；若连打多局出现微卡顿/显存吃紧，7B 模型建议调至 20~24 给游戏多腾出 1.5GB 显存"
+            )
+            form.addRow("GPU 显存卸载层数 (0~99):", self.gpu_layers_spin)
+
             layout.addLayout(form)
 
             test_btn = QPushButton("同时预览【解说字幕】与【现场 DJ 字幕】效果")
@@ -683,6 +708,7 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             self.cfg.audio.enable_dry_stem_cache = self.dry_cache_check.isChecked()
             self.cfg.audio.device = str(self.device_combo.currentData())
             self.cfg.translation.model_preset = str(self.model_combo.currentData())
+            self.cfg.translation.gpu_layers = int(self.gpu_layers_spin.value())
             chosen_season = str(self.season_combo.currentData())
             self.cfg.glossary.season_packs = [chosen_season] if chosen_season else []
             self.pipeline.glossary.set_mycareer_name(self.mc_en_edit.text(), self.mc_zh_edit.text())
@@ -701,11 +727,13 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             elif (
                 self.cfg.audio.source_mode != self._orig_source_mode
                 or self.cfg.audio.enable_dry_stem_cache != self._orig_dry_cache
+                or self.cfg.translation.model_preset != self._orig_model_preset
+                or int(self.cfg.translation.gpu_layers) != self._orig_gpu_layers
             ):
                 QMessageBox.information(
                     self,
-                    "音频源设置已保存",
-                    "音频采集模式或缓存开关已保存，重启字幕程序后生效。",
+                    "引擎设置已保存",
+                    "模型 / GPU 卸载层数 / 音频源设置已保存，重启字幕程序后生效。",
                 )
             self.accept()
 
@@ -732,9 +760,9 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
     # Record every finalized subtitle into its dedicated per-game log under `logs/games/`.
     pipeline.add_subtitle_sink(session_mgr.record_event)
 
-    def _on_teams_changed(_teams: list[str]) -> None:
+    def _on_teams_changed(teams: list[str]) -> None:
         config.save(config_path)
-        if isinstance(pipeline.primary_provider, LiveAsrSubtitleProvider):
+        if teams and isinstance(pipeline.primary_provider, LiveAsrSubtitleProvider):
             pipeline.primary_provider.reload_hotwords_async(
                 on_status=lambda m: bridge.status_received.emit(m)
             )

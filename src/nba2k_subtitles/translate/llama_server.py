@@ -125,6 +125,7 @@ class ManagedLlamaServer:
         gpu_layers = 0 if self.config.runtime_backend == "cpu" else int(self.config.gpu_layers)
         gpu_choice = self._detect_gpu_device()
 
+        ctx_sz = max(512, int(self.config.context_size))
         cmd = [
             str(self.executable),
             "-m",
@@ -134,7 +135,11 @@ class ManagedLlamaServer:
             "--port",
             str(self.port),
             "-c",
-            str(max(512, int(self.config.context_size))),
+            str(ctx_sz),
+            "-b",
+            "256",
+            "-ub",
+            "256",
             "-ngl",
             str(gpu_layers),
             "-np",
@@ -151,7 +156,7 @@ class ManagedLlamaServer:
                 on_status(f"已锁定独显推理设备: {self.selected_device}")
 
         if on_status:
-            on_status(f"正在启动本地翻译引擎 ({self.model_path.name}, ngl={gpu_layers})...")
+            on_status(f"正在启动本地翻译引擎 ({self.model_path.name}, ngl={gpu_layers}, ctx={ctx_sz}, b=256)...")
 
         kwargs: dict = {
             "stdout": subprocess.DEVNULL,
@@ -159,7 +164,9 @@ class ManagedLlamaServer:
             "cwd": str(self.executable.parent),
         }
         if sys.platform == "win32":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            create_no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            below_normal = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
+            kwargs["creationflags"] = create_no_win | below_normal
 
         self._stderr_tail.clear()
         self._proc = subprocess.Popen(cmd, **kwargs)

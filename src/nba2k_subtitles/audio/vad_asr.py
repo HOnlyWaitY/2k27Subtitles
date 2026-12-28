@@ -205,6 +205,7 @@ class SherpaParakeetRecognizer:
                 raise FileNotFoundError(f"Missing Parakeet ASR model file: {f}")
 
         self.hotwords_active = False
+        self._decode_lock = threading.Lock()
         threads = max(1, min(8, int(num_threads)))
 
         if hotwords_file is not None and hotwords_file.is_file() and bpe_vocab.is_file():
@@ -246,10 +247,11 @@ class SherpaParakeetRecognizer:
         )
 
     def decode(self, samples: np.ndarray, sample_rate: int = 16000) -> str:
-        stream = self._recognizer.create_stream()
-        stream.accept_waveform(sample_rate, samples.astype(np.float32, copy=False))
-        self._recognizer.decode_stream(stream)
-        return str(stream.result.text).strip()
+        with self._decode_lock:
+            stream = self._recognizer.create_stream()
+            stream.accept_waveform(sample_rate, samples.astype(np.float32, copy=False))
+            self._recognizer.decode_stream(stream)
+            return str(stream.result.text).strip()
 
 
 class VadAsrEngine:

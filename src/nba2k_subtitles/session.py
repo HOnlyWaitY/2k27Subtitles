@@ -65,6 +65,7 @@ class MatchSessionSnapshot:
     pa_count: int
     cache_hits: int
     median_total_ms: float
+    game_seq: int = 0
 
     @property
     def matchup_title(self) -> str:
@@ -99,6 +100,7 @@ class MatchSessionManager:
 
         self._lock = threading.Lock()
         self._active = False
+        self._game_seq = 0
         self._home_team = ""
         self._away_team = ""
         self._source = "idle"
@@ -148,6 +150,7 @@ class MatchSessionManager:
             pa_count=self._pa_count,
             cache_hits=self._cache_hits,
             median_total_ms=med,
+            game_seq=self._game_seq,
         )
 
     def _build_log_path_locked(self, dt: datetime, home: str, away: str) -> Path:
@@ -179,24 +182,35 @@ class MatchSessionManager:
         except Exception:
             pass
 
-    def _finalize_locked(self, reason: str) -> None:
-        if not self._active:
-            return
-        total = self._sub_count + self._pa_count
-        if total > 0 and self._log_path is not None:
-            hit_pct = (self._cache_hits * 100.0 / total) if total else 0.0
-            med = statistics.median(self._fresh_totals_ms) if self._fresh_totals_ms else 0.0
-            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            self._write_line_locked("")
-            self._write_line_locked("=" * 60)
-            self._write_line_locked(f"结束时间: {now_str} ({reason})")
-            self._write_line_locked(
-                f"本局统计: 解说 {self._sub_count} 条 | 现场DJ {self._pa_count} 条 | "
-                f"缓存命中 {self._cache_hits} ({hit_pct:.1f}%) | 新句中位延迟 {med:.0f} ms"
-            )
-            self._write_line_locked("=" * 60)
+    def _finalize_locked(self, reason: str) -> bool:
+        """Finalize active match and reset team lock/votes back to auto-detect ready state.
+
+        Returns True if active teams were cleared from a previously set matchup.
+        """
+        had_teams = bool(self._home_team or self._away_team or self.config.glossary.active_teams)
+        if self._active:
+            total = self._sub_count + self._pa_count
+            if total > 0 and self._log_path is not None:
+                hit_pct = (self._cache_hits * 100.0 / total) if total else 0.0
+                med = statistics.median(self._fresh_totals_ms) if self._fresh_totals_ms else 0.0
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                self._write_line_locked("")
+                self._write_line_locked("=" * 60)
+                self._write_line_locked(f"结束时间: {now_str} ({reason})")
+                self._write_line_locked(
+                    f"本局统计: 解说 {self._sub_count} 条 | 现场DJ {self._pa_count} 条 | "
+                    f"缓存命中 {self._cache_hits} ({hit_pct:.1f}%) | 新句中位延迟 {med:.0f} ms"
+                )
+                self._write_line_locked("=" * 60)
         self._active = False
         self._source = "idle"
+        self._home_team = ""
+        self._away_team = ""
+        self._teams_locked = False
+        self._team_votes.clear()
+        self._home_hint_votes.clear()
+        self.glossary.set_active_teams([])
+        return had_teams
 
     def start_match(
         self,
@@ -222,6 +236,7 @@ class MatchSessionManager:
                 self._finalize_locked("开始新比赛")
 
             self._active = True
+            self._game_seq += 1
             self._home_team = home
             self._away_team = away
             self._source = source
@@ -285,16 +300,22 @@ class MatchSessionManager:
         return snap
 
     def end_match(self, reason: str = "手动结束本局") -> MatchSessionSnapshot:
-        """Finalize the current game log and write summary stats."""
+        """Finalize the current game log, write summary stats, and reset back to auto-detect."""
         with self._lock:
-            self._finalize_locked(reason)
+            had_teams = self._finalize_locked(reason)
             snap = self._snapshot_locked()
+            teams_cb = self._on_teams_changed
             sess_cb = self._on_session_changed
             status_cb = self._on_status
 
+        if had_teams and teams_cb is not None:
+            try:
+                teams_cb([])
+            except Exception:
+                pass
         if status_cb is not None:
             try:
-                status_cb(f"本局解说日志已保存（{reason}）")
+                status_cb(f"本局解说日志已保存（{reason}），已复位为自动识别下一局对阵")
             except Exception:
                 pass
         if sess_cb is not None:

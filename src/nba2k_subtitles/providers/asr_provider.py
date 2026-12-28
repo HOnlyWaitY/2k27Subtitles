@@ -10,8 +10,10 @@ Shares a single Parakeet TDT recognizer and a single local llama-server across:
 
 from __future__ import annotations
 
+import gc
 import sys
 import threading
+import time
 from typing import Callable
 
 from ..assets import AssetManager
@@ -76,6 +78,11 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
         self._on_status: StatusCallback | None = None
         self._reload_lock = threading.Lock()
         self._reload_gen = 0
+        self._last_hotwords_key: tuple[tuple[str, ...], tuple[str, ...]] | None = None
+        self._wasapi_lock = threading.Lock()
+        self._wasapi_running = False
+        self._wasapi_debounce_gen = 0
+        self._want_wasapi = False
         self._started = False
 
     def add_connection_sink(self, callback: Callable[[bool], None]) -> None:
@@ -93,6 +100,42 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
         except Exception:
             return 0
 
+    def _start_wasapi_fallback(self) -> None:
+        """Start WASAPI loopback capture only when XAudio2 dry stem is disconnected."""
+        with self._wasapi_lock:
+            if (
+                not self._started
+                or not self._want_wasapi
+                or self._wasapi_running
+                or self._xaudio2_connected
+                or self._audio is None
+            ):
+                return
+
+            def _feed_wasapi_if_needed(chunk: AudioChunk) -> None:
+                if self._xaudio2_connected:
+                    return
+                if self._asr_engine is not None:
+                    self._asr_engine.feed_chunk(chunk)
+
+            try:
+                self._audio.start(on_chunk=_feed_wasapi_if_needed, on_status=self._on_status)
+                self._wasapi_running = True
+            except Exception as exc:
+                if self._on_status:
+                    self._on_status(f"WASAPI 兜底监听启动跳过：{exc}")
+
+    def _stop_wasapi_fallback(self) -> None:
+        """Truly stop PyAudioWPatch WASAPI stream while XAudio2 is active (zero 31Hz CPU waste)."""
+        with self._wasapi_lock:
+            if not self._wasapi_running or self._audio is None:
+                return
+            try:
+                self._audio.stop()
+            except Exception:
+                pass
+            self._wasapi_running = False
+
     def reload_hotwords_async(self, on_status: StatusCallback | None = None) -> None:
         """Rebuild Parakeet BPE hotwords in background (zero pause) when matchup teams change."""
         if (
@@ -102,16 +145,21 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
             or not self.config.asr.use_hotwords
         ):
             return
+        hotwords_list = self.glossary.active_hotwords()
+        if not hotwords_list:
+            return
+        teams_key = tuple(self.config.glossary.active_teams)
+        hw_key = (teams_key, tuple(hotwords_list))
         status_cb = on_status or self._on_status
         with self._reload_lock:
+            if hw_key == self._last_hotwords_key:
+                return
             self._reload_gen += 1
             gen = self._reload_gen
 
         def _worker() -> None:
+            old_rec = None
             try:
-                hotwords_list = self.glossary.active_hotwords()
-                if not hotwords_list:
-                    return
                 hw_file = self.glossary.export_asr_hotwords(self._parakeet_dir / "active_hotwords.txt")
                 new_rec = SherpaParakeetRecognizer(
                     model_dir=self._parakeet_dir,
@@ -121,13 +169,22 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
                 )
                 with self._reload_lock:
                     if gen != self._reload_gen or not self._started:
+                        del new_rec
+                        gc.collect()
                         return
                     if self._dry_processor is not None:
+                        old_rec = self._dry_processor.recognizer
                         self._dry_processor.recognizer = new_rec
                     if self._asr_engine is not None:
+                        if old_rec is None:
+                            old_rec = self._asr_engine.recognizer
                         self._asr_engine.recognizer = new_rec
+                    self._last_hotwords_key = hw_key
+                # Release previous ONNX Runtime session & thread pool immediately so Game 2 never accumulates RAM/threads.
+                del old_rec
+                gc.collect()
                 if status_cb:
-                    teams = [self.glossary.team_display_name(c) for c in self.config.glossary.active_teams]
+                    teams = [self.glossary.team_display_name(c) for c in teams_key]
                     label = " vs ".join(teams) if teams else "全赛季"
                     status_cb(f"已动态聚焦 Parakeet 球星热词：{label}（{len(hotwords_list)} 词）")
             except Exception as exc:
@@ -196,6 +253,8 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
                 hotwords_file=hotwords_file,
                 hotwords_score=self.config.asr.hotwords_score,
             )
+            if active_hw and getattr(recognizer, "hotwords_active", False):
+                self._last_hotwords_key = (tuple(self.config.glossary.active_teams), tuple(active_hw))
             if on_status and getattr(recognizer, "hotwords_active", False):
                 on_status(f"已启用 Parakeet BPE 球星热词偏置（{len(active_hw)} 词）")
 
@@ -206,6 +265,8 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
             and source_mode in ("auto", "xaudio2")
         )
         want_wasapi = self._injected_audio is not None or source_mode in ("auto", "wasapi")
+        self._want_wasapi = want_wasapi
+        self._started = True
 
         # 3. Start Phase 2 XAudio2 dry-stem named-pipe server + SQLite cache (Windows).
         if want_xaudio2:
@@ -218,11 +279,34 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
                 translator=translator,
                 glossary=self.glossary,
                 cache=self._dry_cache,
+                stale_drop_ms=self.config.translation.dry_stale_drop_ms,
             )
             self._dry_processor.start(on_subtitle=on_subtitle, on_status=on_status)
 
             def _on_conn_change(connected: bool) -> None:
                 self._xaudio2_connected = connected
+                with self._wasapi_lock:
+                    self._wasapi_debounce_gen += 1
+                    gen = self._wasapi_debounce_gen
+
+                if connected:
+                    # Truly stop WASAPI capture while XAudio2 dry-stem pipe is live!
+                    threading.Thread(
+                        target=self._stop_wasapi_fallback, name="wasapi-stopper", daemon=True
+                    ).start()
+                elif self._want_wasapi and self._injected_audio is None:
+                    # Wait 2s before restarting WASAPI fallback in case game is only reconnecting.
+                    def _delayed_fallback() -> None:
+                        time.sleep(2.0)
+                        with self._wasapi_lock:
+                            if gen != self._wasapi_debounce_gen:
+                                return
+                        self._start_wasapi_fallback()
+
+                    threading.Thread(
+                        target=_delayed_fallback, name="wasapi-fallback-starter", daemon=True
+                    ).start()
+
                 for cb in list(self._connection_sinks):
                     try:
                         cb(connected)
@@ -237,7 +321,7 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
             )
             self._xaudio2_bridge.start()
 
-        # 4. Start Phase 1 WASAPI loopback / WAV pipeline (bypassed automatically while XAudio2 pipe is live).
+        # 4. Prepare Phase 1 WASAPI loopback / WAV pipeline (only runs when XAudio2 is NOT connected).
         if want_wasapi:
             self._translator_worker = TranslationWorker(
                 translator=translator,
@@ -273,20 +357,23 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
 
             self._audio = self._injected_audio or create_audio_source(self.config.audio)
 
-            def _feed_wasapi_if_needed(chunk: AudioChunk) -> None:
-                if self._xaudio2_connected:
-                    return
-                if self._asr_engine is not None:
-                    self._asr_engine.feed_chunk(chunk)
+            # If XAudio2 bridge is active, wait up to 1.5s for an already-running NBA 2K27
+            # to handshake before opening WASAPI loopback (avoids startup race & idle capture).
+            if want_xaudio2 and self._injected_audio is None:
+                deadline = time.monotonic() + 1.5
+                while not self._xaudio2_connected and time.monotonic() < deadline:
+                    time.sleep(0.05)
 
-            self._audio.start(
-                on_chunk=_feed_wasapi_if_needed,
-                on_status=on_status,
-            )
+            if not self._xaudio2_connected:
+                self._start_wasapi_fallback()
 
-        self._started = True
         if on_status:
-            if want_xaudio2 and want_wasapi:
+            if want_xaudio2 and self._xaudio2_connected:
+                cache_n = self.dry_stem_cache_count()
+                on_status(
+                    f"字幕就绪：已直接接管运行中 NBA 2K27 XAudio2 纯净干声（缓存 {cache_n} 条，WASAPI 已休眠）"
+                )
+            elif want_xaudio2 and want_wasapi:
                 cache_n = self.dry_stem_cache_count()
                 on_status(
                     f"字幕就绪：等待 XAudio2 纯净干声连接（缓存 {cache_n} 条，未连接时自动使用 WASAPI 监听）"
@@ -306,6 +393,8 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
     def stop(self, drain: bool = False) -> None:
         self._started = False
         self._xaudio2_connected = False
+        with self._wasapi_lock:
+            self._wasapi_debounce_gen += 1
         if self._xaudio2_bridge is not None:
             try:
                 self._xaudio2_bridge.stop()
@@ -321,11 +410,8 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
                 self._dry_cache.close()
             finally:
                 self._dry_cache = None
-        if self._audio is not None:
-            try:
-                self._audio.stop()
-            finally:
-                self._audio = None
+        self._stop_wasapi_fallback()
+        self._audio = None
         if self._asr_engine is not None:
             try:
                 self._asr_engine.stop()

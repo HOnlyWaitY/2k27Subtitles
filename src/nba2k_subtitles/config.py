@@ -56,8 +56,8 @@ class AsrConfig:
     """Low-latency VAD + Parakeet TDT ASR settings with adaptive noise floor & BPE hotwords."""
 
     model_id: str = "parakeet-tdt-0.6b-v2-int8"
-    # 6 CPU threads keeps Parakeet decode ~110-160ms while leaving GPU 100% for game + llama-server.
-    num_threads: int = 6
+    # 4 CPU threads keeps Parakeet decode ~120ms while leaving more cores untouched for NBA 2K27.
+    num_threads: int = 4
     # Enable native sherpa-onnx Parakeet BPE hotword biasing (loaded from active season roster).
     use_hotwords: bool = True
     hotwords_score: float = 1.6
@@ -96,9 +96,10 @@ class TranslationConfig:
     # Runtime flavor for managed llama.cpp: "vulkan" (single ~30MB zip, zero CUDA toolkit needed, fast on 5070 Ti),
     # "cuda12" (NVIDIA CUDA 12.4), or "cpu".
     runtime_backend: str = "vulkan"
-    # Offload all layers to GPU (~2.1GB VRAM for 3B Q4, ~4.7GB for 7B Q4).
+    # Offload all layers to GPU (~2.1GB VRAM for 3B Q4, ~4.7GB for 7B Q4; lower to 20-24 on 7B if VRAM is tight).
     gpu_layers: int = 99
-    context_size: int = 1024
+    # Single-sentence NBA translation needs <220 tokens; 512 keeps KV-cache & compute scratch VRAM lean.
+    context_size: int = 512
     # Host/port for managed llama-server (port 0 = auto pick free local port).
     host: str = "127.0.0.1"
     port: int = 0
@@ -108,8 +109,10 @@ class TranslationConfig:
     api_key: str = ""
     # Request timeout (seconds). Warmup eliminates cold-start timeouts.
     timeout_s: float = 8.0
-    # Drop queued utterances older than this age (ms) so subtitles never lag behind live play.
+    # Drop queued WASAPI utterances older than this age (ms) so subtitles never lag behind live play.
     stale_drop_ms: int = 2200
+    # Drop queued Phase 2 dry-stem clips older than this age (ms) so a temporary GPU hiccup never snowballs.
+    dry_stale_drop_ms: int = 4000
     # Maximum queued utterances waiting for translation (2 keeps back-to-back split halves intact).
     max_queue_size: int = 2
     # Keep context_turns=0: prevents local 3B/7B models from re-translating previous plays & cuts LLM latency ~40%!

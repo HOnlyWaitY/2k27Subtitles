@@ -190,6 +190,7 @@ class _DryStemJob:
     samples_16k: np.ndarray = field(compare=False)
     is_stream_slice: bool = field(compare=False)
     submitted_at: float = field(compare=False)
+    enqueued_mono: float = field(compare=False, default_factory=time.monotonic)
 
 
 class DryStemSessionProcessor:
@@ -202,16 +203,24 @@ class DryStemSessionProcessor:
         translator: TextTranslatorProtocol,
         glossary: NbaGlossary,
         cache: DryStemCache | None = None,
+        stale_drop_ms: int = 4000,
+        max_queue_size: int = 8,
     ) -> None:
         self.audio_config = audio_config
         self.recognizer = recognizer
         self.translator = translator
         self.glossary = glossary
         self.cache = cache
+        self.stale_drop_ms = max(0, int(stale_drop_ms))
+        self.max_queue_size = max(2, int(max_queue_size))
 
         self._lock = threading.Lock()
         self._voices: dict[int, _VoiceState] = {}
-        self._job_queue: queue.PriorityQueue[_DryStemJob | None] = queue.PriorityQueue(maxsize=48)
+        self._queue_cond = threading.Condition()
+        self._pending_jobs: list[_DryStemJob] = []
+        self._queue_closed = False
+        self.dropped_stale = 0
+        self.dropped_overflow = 0
         self._seq = 0
         self._utterance_id = 100000  # Distinct ID range from Phase 1 WASAPI utterances
         self._on_subtitle: SubtitleCallback | None = None
@@ -230,6 +239,8 @@ class DryStemSessionProcessor:
         self._on_subtitle = on_subtitle
         self._on_status = on_status
         self._stop_event.clear()
+        with self._queue_cond:
+            self._queue_closed = False
         self._worker_thread = threading.Thread(
             target=self._worker_loop, name="xaudio2-dry-worker", daemon=True
         )
@@ -242,13 +253,11 @@ class DryStemSessionProcessor:
     def stop(self, drain: bool = False) -> None:
         self._stop_event.set()
         self.flush_all(now=time.monotonic() + 10.0)
-        if not drain:
-            self._drain_queue_discard()
-        try:
-            self._job_queue.put_nowait(None)
-        except queue.Full:
-            self._drain_queue_discard()
-            self._job_queue.put_nowait(None)
+        with self._queue_cond:
+            if not drain:
+                self._pending_jobs.clear()
+            self._queue_closed = True
+            self._queue_cond.notify_all()
         if self._ticker_thread is not None:
             self._ticker_thread.join(timeout=1.5)
             self._ticker_thread = None
@@ -464,34 +473,67 @@ class DryStemSessionProcessor:
             samples_16k=audio,
             is_stream_slice=is_stream_slice,
             submitted_at=now,
+            enqueued_mono=time.monotonic(),
         )
-        try:
-            self._job_queue.put_nowait(job)
-        except queue.Full:
-            # Drop oldest item if backlogged so live play never falls behind.
-            try:
-                self._job_queue.get_nowait()
-            except queue.Empty:
-                pass
-            try:
-                self._job_queue.put_nowait(job)
-            except queue.Full:
-                pass
+        with self._queue_cond:
+            if self._queue_closed:
+                return
+            if len(self._pending_jobs) >= self.max_queue_size:
+                # Prefer evicting the oldest PA_DJ item first, else oldest commentary item,
+                # so live commentary never gets displaced by older backlog.
+                evict_idx = 0
+                best_key: tuple[int, int] | None = None
+                for idx, pending in enumerate(self._pending_jobs):
+                    key = (-pending.priority, pending.seq)  # priority=1 (PA) smaller -priority -> evicted first
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        evict_idx = idx
+                self._pending_jobs.pop(evict_idx)
+                self.dropped_overflow += 1
+            self._pending_jobs.append(job)
+            self._queue_cond.notify()
 
     def _ticker_loop(self) -> None:
         while not self._stop_event.wait(0.04):
             self.poll_timeouts()
 
+    def _pop_next_job(self) -> _DryStemJob | None:
+        with self._queue_cond:
+            while not self._pending_jobs and not self._queue_closed:
+                self._queue_cond.wait(timeout=0.2)
+            if not self._pending_jobs:
+                return None
+            # Pick highest priority (0=COMMENTARY before 1=PA_DJ), then oldest seq.
+            best_idx = 0
+            best_key = (self._pending_jobs[0].priority, self._pending_jobs[0].seq)
+            for idx in range(1, len(self._pending_jobs)):
+                cand = (self._pending_jobs[idx].priority, self._pending_jobs[idx].seq)
+                if cand < best_key:
+                    best_key = cand
+                    best_idx = idx
+            return self._pending_jobs.pop(best_idx)
+
     def _worker_loop(self) -> None:
         while True:
-            job = self._job_queue.get()
+            job = self._pop_next_job()
             if job is None:
                 break
+            if self.stale_drop_ms > 0:
+                age_ms = (time.monotonic() - job.enqueued_mono) * 1000.0
+                if age_ms > self.stale_drop_ms:
+                    self.dropped_stale += 1
+                    continue
             try:
                 self._process_job(job)
             except Exception as exc:
                 if self._on_status:
-                    self._on_status(f"XAudio2 干声处理异常：{exc}")
+                    err_low = str(exc).lower()
+                    if "timed out" in err_low or "timeout" in err_low:
+                        self._on_status(
+                            "XAudio2 干声翻译超时（可能游戏已占满显存/GPU；可在设置中将 GPU 卸载层数调至 20~24 或改用 3B 模型）"
+                        )
+                    else:
+                        self._on_status(f"XAudio2 干声处理异常：{exc}")
 
     def _is_valid_channel_text(self, text: str, channel: SubtitleChannel) -> bool:
         if is_valid_speech_text(text):
@@ -659,11 +701,8 @@ class DryStemSessionProcessor:
         self._on_subtitle(event)
 
     def _drain_queue_discard(self) -> None:
-        while True:
-            try:
-                self._job_queue.get_nowait()
-            except queue.Empty:
-                break
+        with self._queue_cond:
+            self._pending_jobs.clear()
 
 
 def feed_binary_stream(
@@ -692,6 +731,34 @@ def feed_binary_stream(
             sample_rate=sample_rate,
             payload=payload,
         )
+
+
+def _build_permissive_pipe_security():
+    """Build a local Win32 SECURITY_ATTRIBUTES (NULL DACL) so elevated/non-elevated NBA2K27.exe can always connect."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class SECURITY_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [
+                ("nLength", wintypes.DWORD),
+                ("lpSecurityDescriptor", wintypes.LPVOID),
+                ("bInheritHandle", wintypes.BOOL),
+            ]
+
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        sd_buf = ctypes.create_string_buffer(64)
+        if not advapi32.InitializeSecurityDescriptor(sd_buf, 1):
+            return None, None
+        if not advapi32.SetSecurityDescriptorDacl(sd_buf, True, None, False):
+            return None, None
+        sa = SECURITY_ATTRIBUTES()
+        sa.nLength = ctypes.sizeof(SECURITY_ATTRIBUTES)
+        sa.lpSecurityDescriptor = ctypes.addressof(sd_buf)
+        sa.bInheritHandle = False
+        return sa, sd_buf
+    except Exception:
+        return None, None
 
 
 class XAudio2NamedPipeBridge:
@@ -791,6 +858,8 @@ class XAudio2NamedPipeBridge:
         PIPE_WAIT = 0x00000000
         ERROR_PIPE_CONNECTED = 535
         INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+        sec_attr, _sd_keepalive = _build_permissive_pipe_security()
+        sec_ptr = ctypes.byref(sec_attr) if sec_attr is not None else None
 
         while not self._stop_event.is_set():
             handle = kernel32.CreateNamedPipeW(
@@ -801,7 +870,7 @@ class XAudio2NamedPipeBridge:
                 0,
                 262144,
                 0,
-                None,
+                sec_ptr,
             )
             if handle == INVALID_HANDLE_VALUE or not handle:
                 time.sleep(0.5)
