@@ -136,6 +136,14 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
                 pass
             self._wasapi_running = False
 
+    def _effective_asr_threads(self) -> int:
+        req = max(1, int(self.config.asr.num_threads))
+        iso = max(0, int(self.config.asr.cpu_isolate_cores))
+        if iso > 0:
+            # Cap ONNX threads to isolated tail cores so old config.json (num_threads=6) never oversubscribes.
+            return min(req, iso)
+        return req
+
     def reload_hotwords_async(self, on_status: StatusCallback | None = None) -> None:
         """Rebuild Parakeet BPE hotwords in background (zero pause) when matchup teams change."""
         if (
@@ -163,9 +171,10 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
                 hw_file = self.glossary.export_asr_hotwords(self._parakeet_dir / "active_hotwords.txt")
                 new_rec = SherpaParakeetRecognizer(
                     model_dir=self._parakeet_dir,
-                    num_threads=self.config.asr.num_threads,
+                    num_threads=self._effective_asr_threads(),
                     hotwords_file=hw_file,
                     hotwords_score=self.config.asr.hotwords_score,
+                    max_active_paths=self.config.asr.max_active_paths,
                 )
                 with self._reload_lock:
                     if gen != self._reload_gen or not self._started:
@@ -201,6 +210,13 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
         if self._started:
             return
         self._on_status = on_status
+
+        from ..cpu_guard import apply_background_cpu_policy
+
+        cpu_plan = apply_background_cpu_policy(self.config.asr.cpu_isolate_cores)
+        if on_status and self._injected_audio is None:
+            on_status(cpu_plan.describe())
+
         assets = AssetManager(self.config)
         paths = assets.resolve_paths()
 
@@ -220,6 +236,7 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
                     executable=paths.llama_server_exe,
                     model_path=paths.llm_model_gguf,
                     config=self.config.translation,
+                    cpu_isolate_cores=self.config.asr.cpu_isolate_cores,
                 )
                 base_url = self._llama_server.start(on_status=on_status)
             else:
@@ -242,16 +259,18 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
             active_hw = self.glossary.active_hotwords()
             if self.config.asr.use_hotwords and active_hw:
                 hotwords_file = self.glossary.export_asr_hotwords(paths.parakeet_dir / "active_hotwords.txt")
+            eff_threads = self._effective_asr_threads()
             if on_status:
                 seasons = ",".join(self.glossary.loaded_seasons) or "基础词典"
                 on_status(
-                    f"正在加载 Parakeet TDT 0.6B ASR 模型（CPU {self.config.asr.num_threads} 线程，赛季词库：{seasons}）..."
+                    f"正在加载 Parakeet TDT 0.6B ASR 模型（CPU {eff_threads} 线程 / beam={self.config.asr.max_active_paths}，赛季词库：{seasons}）..."
                 )
             recognizer = SherpaParakeetRecognizer(
                 model_dir=paths.parakeet_dir,
-                num_threads=self.config.asr.num_threads,
+                num_threads=eff_threads,
                 hotwords_file=hotwords_file,
                 hotwords_score=self.config.asr.hotwords_score,
+                max_active_paths=self.config.asr.max_active_paths,
             )
             if active_hw and getattr(recognizer, "hotwords_active", False):
                 self._last_hotwords_key = (tuple(self.config.glossary.active_teams), tuple(active_hw))

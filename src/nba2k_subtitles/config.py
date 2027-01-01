@@ -56,11 +56,15 @@ class AsrConfig:
     """Low-latency VAD + Parakeet TDT ASR settings with adaptive noise floor & BPE hotwords."""
 
     model_id: str = "parakeet-tdt-0.6b-v2-int8"
-    # 4 CPU threads keeps Parakeet decode ~120ms while leaving more cores untouched for NBA 2K27.
-    num_threads: int = 4
+    # 2 CPU threads on isolated tail cores keeps Parakeet ~180ms (still 2s ahead of 2K pre-buffer) with zero game stutter.
+    num_threads: int = 2
+    # Pin subtitle app + llama-server to the last N logical CPU cores (E-cores on Intel) so NBA 2K27 cores stay 100% free (0=off).
+    cpu_isolate_cores: int = 2
     # Enable native sherpa-onnx Parakeet BPE hotword biasing (loaded from active season roster).
     use_hotwords: bool = True
     hotwords_score: float = 1.6
+    # Beam width for hotword modified_beam_search (2 halves decoder CPU spikes while keeping full BPE hotword bias).
+    max_active_paths: int = 2
     # Silero VAD threshold (works alongside adaptive noise floor so crowd beds don't stall VAD).
     vad_threshold: float = 0.45
     # Clean end-of-sentence pause (ms).

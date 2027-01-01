@@ -78,23 +78,11 @@ def _apply_win32_click_through(hwnd: int, click_through: bool) -> None:
         pass
 
 
-def _set_below_normal_priority() -> None:
-    """Lower Windows process priority so ASR/GUI work never preempts NBA 2K27 render threads."""
-    if sys.platform != "win32":
-        return
-    try:
-        import ctypes
-
-        BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
-        kernel32 = ctypes.windll.kernel32
-        kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS)
-    except Exception:
-        pass
-
-
 def run_hud_app(config: AppConfig, config_path: Path) -> int:
     """Launch the PySide6 dual-lane floating HUD, system tray, and live subtitle pipeline."""
-    _set_below_normal_priority()
+    from ..cpu_guard import apply_background_cpu_policy
+
+    apply_background_cpu_policy(config.asr.cpu_isolate_cores)
     from PySide6.QtCore import (
         QEasingCurve,
         QObject,
@@ -531,6 +519,8 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             self._orig_dry_cache = cfg.audio.enable_dry_stem_cache
             self._orig_model_preset = cfg.translation.model_preset
             self._orig_gpu_layers = int(cfg.translation.gpu_layers)
+            self._orig_cpu_isolate = int(cfg.asr.cpu_isolate_cores)
+            self._orig_asr_threads = int(cfg.asr.num_threads)
             self.setWindowTitle("NBA 2K27 实时字幕设置")
             self.setMinimumWidth(540)
 
@@ -636,9 +626,25 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             self.gpu_layers_spin.setRange(0, 99)
             self.gpu_layers_spin.setValue(max(0, min(99, int(cfg.translation.gpu_layers))))
             self.gpu_layers_spin.setToolTip(
-                "99 = 全部放显卡（默认最快）；若连打多局出现微卡顿/显存吃紧，7B 模型建议调至 20~24 给游戏多腾出 1.5GB 显存"
+                "99 = 全部放显卡（默认最快）；若显存吃紧可调至 20~24 给游戏腾出 1.5GB 显存"
             )
             form.addRow("GPU 显存卸载层数 (0~99):", self.gpu_layers_spin)
+
+            self.cpu_isolate_spin = QSpinBox()
+            self.cpu_isolate_spin.setRange(0, 8)
+            self.cpu_isolate_spin.setValue(max(0, min(8, int(cfg.asr.cpu_isolate_cores))))
+            self.cpu_isolate_spin.setToolTip(
+                "推荐 2：将字幕进程和翻译引擎锁死在最后 2 个逻辑核（Intel 小核/尾核），彻底杜绝 CPU 占满导致游戏卡顿；0 = 不限制"
+            )
+            form.addRow("CPU 物理核心隔离核数 (推荐 2):", self.cpu_isolate_spin)
+
+            self.asr_threads_spin = QSpinBox()
+            self.asr_threads_spin.setRange(1, 8)
+            self.asr_threads_spin.setValue(max(1, min(8, int(cfg.asr.num_threads))))
+            self.asr_threads_spin.setToolTip(
+                "推荐 2：开启核心隔离时会自动封顶不超过隔离核数，防止语音识别瞬间拉满整颗 CPU"
+            )
+            form.addRow("语音识别 CPU 线程数 (推荐 2):", self.asr_threads_spin)
 
             layout.addLayout(form)
 
@@ -709,6 +715,8 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             self.cfg.audio.device = str(self.device_combo.currentData())
             self.cfg.translation.model_preset = str(self.model_combo.currentData())
             self.cfg.translation.gpu_layers = int(self.gpu_layers_spin.value())
+            self.cfg.asr.cpu_isolate_cores = int(self.cpu_isolate_spin.value())
+            self.cfg.asr.num_threads = int(self.asr_threads_spin.value())
             chosen_season = str(self.season_combo.currentData())
             self.cfg.glossary.season_packs = [chosen_season] if chosen_season else []
             self.pipeline.glossary.set_mycareer_name(self.mc_en_edit.text(), self.mc_zh_edit.text())
@@ -729,11 +737,13 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
                 or self.cfg.audio.enable_dry_stem_cache != self._orig_dry_cache
                 or self.cfg.translation.model_preset != self._orig_model_preset
                 or int(self.cfg.translation.gpu_layers) != self._orig_gpu_layers
+                or int(self.cfg.asr.cpu_isolate_cores) != self._orig_cpu_isolate
+                or int(self.cfg.asr.num_threads) != self._orig_asr_threads
             ):
                 QMessageBox.information(
                     self,
                     "引擎设置已保存",
-                    "模型 / GPU 卸载层数 / 音频源设置已保存，重启字幕程序后生效。",
+                    "CPU 隔离 / 线程数 / 模型 / 音频源设置已保存，重启字幕程序后生效。",
                 )
             self.accept()
 

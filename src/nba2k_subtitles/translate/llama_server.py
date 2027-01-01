@@ -69,10 +69,12 @@ class ManagedLlamaServer:
         executable: Path,
         model_path: Path,
         config: TranslationConfig,
+        cpu_isolate_cores: int = 2,
     ) -> None:
         self.executable = Path(executable)
         self.model_path = Path(model_path)
         self.config = config
+        self.cpu_isolate_cores = max(0, int(cpu_isolate_cores))
         self.port: int = 0
         self.selected_device: str = ""
         self._proc: subprocess.Popen[bytes] | None = None
@@ -112,20 +114,16 @@ class ManagedLlamaServer:
         except Exception:
             return None
 
-    def start(self, on_status: StatusCallback | None = None, timeout_s: float = 45.0) -> str:
-        """Start llama-server, wait for `/health`, and warm up GPU shaders."""
-        if self.running:
-            return self.base_url
-        if not self.executable.exists():
-            raise FileNotFoundError(f"llama-server executable not found: {self.executable}")
-        if not self.model_path.exists():
-            raise FileNotFoundError(f"GGUF translation model not found: {self.model_path}")
-
-        self.port = self.config.port if self.config.port > 0 else pick_free_port(self.config.host)
+    def build_command(self, gpu_choice: tuple[str, str] | None = None) -> list[str]:
+        """Build low-CPU-footprint llama-server command (`-t 2 -tb 2 --poll 0`, lean ctx/batch)."""
         gpu_layers = 0 if self.config.runtime_backend == "cpu" else int(self.config.gpu_layers)
-        gpu_choice = self._detect_gpu_device()
-
-        ctx_sz = max(512, int(self.config.context_size))
+        # Single-sentence translation (context_turns=0) needs <220 tokens; cap at 512 even on old config.json.
+        raw_ctx = max(512, int(self.config.context_size))
+        ctx_sz = min(raw_ctx, 512) if int(self.config.context_turns) == 0 else raw_ctx
+        # Cap ggml CPU threads (2 when GPU-offloaded, or isolated core count) and disable spin-wait (--poll 0).
+        cpu_threads = 2 if gpu_layers > 0 else max(2, self.cpu_isolate_cores or 2)
+        if self.cpu_isolate_cores > 0:
+            cpu_threads = min(cpu_threads, self.cpu_isolate_cores)
         cmd = [
             str(self.executable),
             "-m",
@@ -140,6 +138,12 @@ class ManagedLlamaServer:
             "256",
             "-ub",
             "256",
+            "-t",
+            str(cpu_threads),
+            "-tb",
+            str(cpu_threads),
+            "--poll",
+            "0",
             "-ngl",
             str(gpu_layers),
             "-np",
@@ -149,14 +153,35 @@ class ManagedLlamaServer:
             "--no-webui",
         ]
         if gpu_choice is not None:
+            cmd.extend(["--device", gpu_choice[0]])
+        return cmd
+
+    def start(self, on_status: StatusCallback | None = None, timeout_s: float = 45.0) -> str:
+        """Start llama-server, pin to background CPU cores, wait for `/health`, and warm up GPU shaders."""
+        from ..cpu_guard import apply_background_cpu_policy
+
+        if self.running:
+            return self.base_url
+        if not self.executable.exists():
+            raise FileNotFoundError(f"llama-server executable not found: {self.executable}")
+        if not self.model_path.exists():
+            raise FileNotFoundError(f"GGUF translation model not found: {self.model_path}")
+
+        self.port = self.config.port if self.config.port > 0 else pick_free_port(self.config.host)
+        gpu_layers = 0 if self.config.runtime_backend == "cpu" else int(self.config.gpu_layers)
+        gpu_choice = self._detect_gpu_device()
+        cmd = self.build_command(gpu_choice=gpu_choice)
+
+        if gpu_choice is not None:
             dev_id, desc = gpu_choice
             self.selected_device = f"{dev_id} ({desc})"
-            cmd.extend(["--device", dev_id])
             if on_status:
                 on_status(f"已锁定独显推理设备: {self.selected_device}")
 
         if on_status:
-            on_status(f"正在启动本地翻译引擎 ({self.model_path.name}, ngl={gpu_layers}, ctx={ctx_sz}, b=256)...")
+            on_status(
+                f"正在启动本地翻译引擎 ({self.model_path.name}, ngl={gpu_layers}, poll=0, t={cmd[cmd.index('-t') + 1]})..."
+            )
 
         kwargs: dict = {
             "stdout": subprocess.DEVNULL,
@@ -170,6 +195,8 @@ class ManagedLlamaServer:
 
         self._stderr_tail.clear()
         self._proc = subprocess.Popen(cmd, **kwargs)
+        if sys.platform == "win32" and getattr(self._proc, "_handle", None):
+            apply_background_cpu_policy(self.cpu_isolate_cores, process_handle=int(self._proc._handle))
         self._stderr_thread = threading.Thread(
             target=self._drain_stderr,
             name="llama-server-stderr",

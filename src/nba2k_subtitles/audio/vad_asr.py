@@ -189,10 +189,15 @@ class SherpaParakeetRecognizer:
     def __init__(
         self,
         model_dir: Path,
-        num_threads: int = 6,
+        num_threads: int = 2,
         hotwords_file: Path | None = None,
         hotwords_score: float = 1.6,
+        max_active_paths: int = 2,
     ) -> None:
+        from ..cpu_guard import configure_passive_omp_env
+
+        threads = max(1, min(8, int(num_threads)))
+        configure_passive_omp_env(threads)
         import sherpa_onnx
 
         encoder = model_dir / "encoder.int8.onnx"
@@ -206,7 +211,7 @@ class SherpaParakeetRecognizer:
 
         self.hotwords_active = False
         self._decode_lock = threading.Lock()
-        threads = max(1, min(8, int(num_threads)))
+        beam_paths = max(2, min(8, int(max_active_paths)))
 
         if hotwords_file is not None and hotwords_file.is_file() and bpe_vocab.is_file():
             try:
@@ -219,7 +224,7 @@ class SherpaParakeetRecognizer:
                     sample_rate=16000,
                     feature_dim=80,
                     decoding_method="modified_beam_search",
-                    max_active_paths=4,
+                    max_active_paths=beam_paths,
                     modeling_unit="bpe",
                     bpe_vocab=str(bpe_vocab),
                     hotwords_file=str(hotwords_file),
