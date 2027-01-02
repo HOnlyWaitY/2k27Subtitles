@@ -115,15 +115,11 @@ class ManagedLlamaServer:
             return None
 
     def build_command(self, gpu_choice: tuple[str, str] | None = None) -> list[str]:
-        """Build lean low-latency llama-server command (normal priority, no --poll 0 timer sleep)."""
+        """Build clean v0.3.1-style fast llama-server command (no -b/-ub split or GPU thread cap)."""
         gpu_layers = 0 if self.config.runtime_backend == "cpu" else int(self.config.gpu_layers)
         # Single-sentence translation (context_turns=0) needs <220 tokens; cap at 512 even on old config.json.
         raw_ctx = max(512, int(self.config.context_size))
         ctx_sz = min(raw_ctx, 512) if int(self.config.context_turns) == 0 else raw_ctx
-        # Keep lean ggml CPU threads (2 when GPU-offloaded, or 4/isolated count on CPU backend).
-        cpu_threads = 2 if gpu_layers > 0 else max(2, self.cpu_isolate_cores or 4)
-        if self.cpu_isolate_cores > 0:
-            cpu_threads = min(cpu_threads, self.cpu_isolate_cores)
         cmd = [
             str(self.executable),
             "-m",
@@ -134,14 +130,6 @@ class ManagedLlamaServer:
             str(self.port),
             "-c",
             str(ctx_sz),
-            "-b",
-            "256",
-            "-ub",
-            "256",
-            "-t",
-            str(cpu_threads),
-            "-tb",
-            str(cpu_threads),
             "-ngl",
             str(gpu_layers),
             "-np",
@@ -150,6 +138,10 @@ class ManagedLlamaServer:
             "auto",
             "--no-webui",
         ]
+        # Only pin CPU thread count on pure CPU backend; let GPU-offloaded Vulkan/CUDA use defaults.
+        if gpu_layers == 0:
+            cpu_threads = max(2, self.cpu_isolate_cores or 4)
+            cmd.extend(["-t", str(cpu_threads)])
         if gpu_choice is not None:
             cmd.extend(["--device", gpu_choice[0]])
         return cmd
@@ -176,7 +168,7 @@ class ManagedLlamaServer:
 
         if on_status:
             on_status(
-                f"正在启动本地翻译引擎 ({self.model_path.name}, backend={self.config.runtime_backend}, ngl={gpu_layers}, t={cmd[cmd.index('-t') + 1]})..."
+                f"正在启动本地翻译引擎 ({self.model_path.name}, backend={self.config.runtime_backend}, ngl={gpu_layers})..."
             )
 
         kwargs: dict = {
@@ -186,7 +178,8 @@ class ManagedLlamaServer:
         }
         if sys.platform == "win32":
             create_no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            kwargs["creationflags"] = create_no_win
+            normal_priority = getattr(subprocess, "NORMAL_PRIORITY_CLASS", 0x00000020)
+            kwargs["creationflags"] = create_no_win | normal_priority
 
         self._stderr_tail.clear()
         self._proc = subprocess.Popen(cmd, **kwargs)
@@ -241,14 +234,15 @@ class ManagedLlamaServer:
         raise TimeoutError(f"等待本地 llama-server 就绪超时 ({timeout_s:.0f}s):\n{tail}")
 
     def _warmup(self, on_status: StatusCallback | None = None) -> None:
-        """Warm up Vulkan shaders and exact SYSTEM_PROMPT KV-cache prefix before live play."""
+        """Warm up Vulkan/CUDA shaders and exact SYSTEM_PROMPT KV-cache prefix before live play."""
         from .translator import SYSTEM_PROMPT
 
         if on_status:
             on_status("正在预热 GPU 着色器与正式提示词 KV 缓存（避免首句慢/超时）...")
         t0 = time.perf_counter()
+        warmup_timeout = 60.0 if self.config.runtime_backend == "cuda12" else 30.0
         try:
-            with httpx.Client(timeout=httpx.Timeout(30.0, connect=3.0), trust_env=False) as client:
+            with httpx.Client(timeout=httpx.Timeout(warmup_timeout, connect=3.0), trust_env=False) as client:
                 client.post(
                     f"{self.base_url}/chat/completions",
                     json={

@@ -34,25 +34,38 @@ def test_cpu_isolation_plan_pins_tail_cores_and_reserves_game_cores() -> None:
     assert compute_cpu_isolation_plan(isolate_cores=0, total_cpus=16).enabled is False
 
 
-def test_llama_server_build_command_removes_poll_sleep_and_caps_ctx() -> None:
+def test_llama_server_build_command_restores_fast_gpu_defaults_and_caps_ctx() -> None:
     # Simulate an old copied config.json with context_size=1024
     cfg = TranslationConfig(context_size=1024, context_turns=0, gpu_layers=99)
     srv = ManagedLlamaServer(
         executable=Path("llama-server.exe"),
         model_path=Path("qwen2.5-7b.gguf"),
         config=cfg,
-        cpu_isolate_cores=2,
+        cpu_isolate_cores=0,
     )
     srv.port = 18080
     cmd = srv.build_command(gpu_choice=("Vulkan0", "NVIDIA GeForce RTX 5070 Ti"))
 
     assert cmd[cmd.index("-c") + 1] == "512"
-    assert cmd[cmd.index("-b") + 1] == "256"
-    assert cmd[cmd.index("-ub") + 1] == "256"
-    assert cmd[cmd.index("-t") + 1] == "2"
-    assert cmd[cmd.index("-tb") + 1] == "2"
-    assert "--poll" not in cmd
+    assert cmd[cmd.index("-ngl") + 1] == "99"
     assert cmd[cmd.index("--device") + 1] == "Vulkan0"
+    assert "--poll" not in cmd
+    assert "-b" not in cmd
+    assert "-ub" not in cmd
+    assert "-t" not in cmd
+    assert "-tb" not in cmd
+
+    cpu_cfg = TranslationConfig(runtime_backend="cpu", context_size=1024, context_turns=0, gpu_layers=99)
+    cpu_srv = ManagedLlamaServer(
+        executable=Path("llama-server.exe"),
+        model_path=Path("qwen2.5-7b.gguf"),
+        config=cpu_cfg,
+        cpu_isolate_cores=0,
+    )
+    cpu_srv.port = 18081
+    cpu_cmd = cpu_srv.build_command(gpu_choice=None)
+    assert cpu_cmd[cpu_cmd.index("-ngl") + 1] == "0"
+    assert cpu_cmd[cpu_cmd.index("-t") + 1] == "4"
 
 
 def test_effective_asr_threads_caps_legacy_six_threads_to_isolated_cores() -> None:
@@ -95,7 +108,7 @@ def test_pick_sherpa_cuda_wheel_url_selects_highest_matching_cp312_wheel() -> No
     assert mod.pick_sherpa_cuda_wheel_url(sample_html, 3, 13, arch="win_amd64") is None
 
 
-def test_parakeet_recognizer_falls_back_gracefully_from_cuda_to_cpu(tmp_path: Path, monkeypatch) -> None:
+def test_parakeet_int8_locks_to_cpu_without_invoking_cuda(tmp_path: Path, monkeypatch) -> None:
     for fname in ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"):
         (tmp_path / fname).write_bytes(b"stub")
 
@@ -108,8 +121,6 @@ def test_parakeet_recognizer_falls_back_gracefully_from_cuda_to_cpu(tmp_path: Pa
             nthr = kwargs.get("num_threads", 0)
             method = kwargs.get("decoding_method", "")
             calls.append((prov, nthr, method))
-            if prov == "cuda":
-                raise RuntimeError("CUDA provider unavailable in fake module")
             return object()
 
     fake_sherpa = types.ModuleType("sherpa_onnx")
@@ -117,7 +128,15 @@ def test_parakeet_recognizer_falls_back_gracefully_from_cuda_to_cpu(tmp_path: Pa
     fake_sherpa.OfflineRecognizer = _FakeOfflineRecognizer
     monkeypatch.setitem(sys.modules, "sherpa_onnx", fake_sherpa)
 
-    rec = SherpaParakeetRecognizer(model_dir=tmp_path, num_threads=4, provider="auto")
-    assert rec.active_provider == "cpu"
-    assert "CUDA provider unavailable" in rec.cuda_fallback_error
-    assert calls == [("cuda", 1, "greedy_search"), ("cpu", 4, "greedy_search")]
+    # Even if an old config.json requests provider="cuda", int8 Parakeet MUST stay on CPU.
+    rec_cuda = SherpaParakeetRecognizer(model_dir=tmp_path, num_threads=4, provider="cuda")
+    assert rec_cuda.active_provider == "cpu"
+    assert "CPU 动态量化" in rec_cuda.cuda_fallback_error
+    assert calls == [("cpu", 4, "greedy_search")]
+
+    # provider="auto" silently picks CPU for int8 without warning noise.
+    calls.clear()
+    rec_auto = SherpaParakeetRecognizer(model_dir=tmp_path, num_threads=4, provider="auto")
+    assert rec_auto.active_provider == "cpu"
+    assert rec_auto.cuda_fallback_error == ""
+    assert calls == [("cpu", 4, "greedy_search")]

@@ -644,9 +644,9 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             form.addRow("WASAPI 回环设备:", self.device_combo)
 
             self.model_combo = QComboBox()
-            self.model_combo.addItem("Qwen2.5-7B Q4（旗舰准确度，推荐 5070 Ti，约 4.4GB）", "qwen2.5-7b-q4")
-            self.model_combo.addItem("Qwen2.5-3B Q4（均衡极速，默认，约 2.0GB）", "qwen2.5-3b-q4")
-            self.model_combo.addItem("Qwen2.5-1.5B Q4（最省显存，约 1.1GB）", "qwen2.5-1.5b-q4")
+            self.model_combo.addItem("Qwen2.5-3B Q4（强烈推荐：仅占 ~2.2GB 显存，~50ms 极速，连打多局不爆显存不卡顿）", "qwen2.5-3b-q4")
+            self.model_combo.addItem("Qwen2.5-7B Q4（占 ~5.2GB 显存，16G显卡连打第2局易爆显存；建议将卸载层数降至 16~20）", "qwen2.5-7b-q4")
+            self.model_combo.addItem("Qwen2.5-1.5B Q4（最省显存，仅 ~1.2GB，极限流畅）", "qwen2.5-1.5b-q4")
             m_idx = self.model_combo.findData(cfg.translation.model_preset)
             if m_idx >= 0:
                 self.model_combo.setCurrentIndex(m_idx)
@@ -665,14 +665,13 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             self.gpu_layers_spin.setRange(0, 99)
             self.gpu_layers_spin.setValue(max(0, min(99, int(cfg.translation.gpu_layers))))
             self.gpu_layers_spin.setToolTip(
-                "99 = 全部放显卡（默认最快）；若显存吃紧可调至 20~24 给游戏腾出 1.5GB 显存"
+                "99 = 全部放显卡（3B 模型强烈推荐 99）；若用 7B 且连打第 2 局卡顿，可改用 3B 或将此处调至 16~20 腾出 ~2.5GB 显存"
             )
             form.addRow("GPU 显存卸载层数 (0~99):", self.gpu_layers_spin)
 
             self.asr_provider_combo = QComboBox()
-            self.asr_provider_combo.addItem("自动（已装 CUDA 包用显卡，否则用 CPU）", "auto")
-            self.asr_provider_combo.addItem("NVIDIA RTX 显卡 (CUDA 加速，需先运行 Enable-GPU-ASR.bat)", "cuda")
-            self.asr_provider_combo.addItem("仅 CPU（不占显卡，显卡高负载时推荐）", "cpu")
+            self.asr_provider_combo.addItem("仅 CPU（推荐，Parakeet int8 为 CPU 专用量化模型，零显存占用）", "cpu")
+            self.asr_provider_combo.addItem("自动（int8 模型自动锁定 CPU）", "auto")
             ap_idx = self.asr_provider_combo.findData(cfg.asr.provider)
             if ap_idx >= 0:
                 self.asr_provider_combo.setCurrentIndex(ap_idx)
@@ -957,30 +956,6 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
     uninstall_bridge_action = QAction("一键卸载干声桥接（恢复官方原版）...", bridge_menu)
     uninstall_bridge_action.triggered.connect(lambda: _launch_bridge_script("Uninstall-XAudio2-Bridge.bat"))
     bridge_menu.addAction(uninstall_bridge_action)
-
-    def _launch_gpu_asr_script() -> None:
-        script_path = project_root() / "Enable-GPU-ASR.bat"
-        if not script_path.exists():
-            QMessageBox.warning(
-                None,
-                "未找到加速脚本",
-                f"找不到脚本文件：\n{script_path}\n\n请确认已解压完整发布包。",
-            )
-            return
-        if sys.platform == "win32":
-            try:
-                subprocess.Popen(
-                    ["cmd", "/c", "start", "", str(script_path)],
-                    cwd=str(project_root()),
-                )
-            except Exception as exc:
-                QMessageBox.warning(None, "启动脚本失败", f"无法运行 Enable-GPU-ASR.bat：{exc}")
-        else:
-            QMessageBox.information(None, "仅限 Windows", f"请在 Windows 下双击运行：\n{script_path}")
-
-    gpu_asr_action = QAction("开启 RTX 显卡 GPU 语音识别加速 (Enable-GPU-ASR.bat)...", menu)
-    gpu_asr_action.triggered.connect(_launch_gpu_asr_script)
-    menu.addAction(gpu_asr_action)
 
     def _show_error_details() -> None:
         msg = last_error[0] or "当前没有启动报错。"

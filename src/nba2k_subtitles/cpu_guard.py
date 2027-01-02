@@ -75,8 +75,10 @@ def apply_background_cpu_policy(
     *,
     process_handle: int | None = None,
 ) -> CpuIsolationPlan:
-    """Apply BELOW_NORMAL priority and tail-core CPU affinity to current or child Windows process."""
+    """Apply BELOW_NORMAL priority and tail-core CPU affinity only when isolation is enabled."""
     plan = compute_cpu_isolation_plan(isolate_cores)
+    if not plan.enabled or plan.affinity_mask <= 0:
+        return plan
     if sys.platform != "win32":
         return plan
     try:
@@ -93,8 +95,7 @@ def apply_background_cpu_policy(
         handle = process_handle if process_handle is not None else kernel32.GetCurrentProcess()
         BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
         kernel32.SetPriorityClass(handle, BELOW_NORMAL_PRIORITY_CLASS)
-        if plan.enabled and plan.affinity_mask > 0:
-            kernel32.SetProcessAffinityMask(handle, ctypes.c_size_t(plan.affinity_mask))
+        kernel32.SetProcessAffinityMask(handle, ctypes.c_size_t(plan.affinity_mask))
     except Exception:
         pass
     return plan

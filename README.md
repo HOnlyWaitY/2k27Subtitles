@@ -1,8 +1,8 @@
-# NBA 2K27 实时解说中文字幕（v0.3.5 极速翻译修复 + DX12 零微卡顿 + RTX CUDA 语音加速版）
+# NBA 2K27 实时解说中文字幕（v0.3.6 紧急修复版：恢复 v0.3.1 极速流畅 + 锁定 int8 CPU）
 
 参考 [Veyra-NRVideo](https://github.com/Likely7/Veyra-NRVideo) 的低延迟实时字幕架构与 HUD 呈现思路，专为 **PC 离线游玩 NBA 2K27（含 MyCareer / 复古赛季）** 打造的纯本地低延迟解说 + 现场 DJ 中文字幕工具。
 
-- **v0.3.5 翻译极速恢复 & DX12 零微卡顿 & RTX CUDA 加速**：移除导致翻译慢 4~6 倍的 `--poll 0` 睡眠限速与低优先级/绑核限制，恢复 `llama-server` 120–160 ms 秒翻速度；移除透明悬浮条的 60Hz 透明度渐变动画与 `QGraphicsDropShadowEffect`，无字幕时彻底隐藏避免阻塞 DX12 MPO / DWM 合成；高级设置开放翻译后端切换（`Vulkan` / `CUDA 12` / `CPU`）与语音识别设备切换（`auto` / `cuda` / `cpu`），并附带一键 **`Enable-GPU-ASR.bat`** 自动部署 CUDA 12 + cuDNN 9 与 `sherpa-onnx +cuda` 轮子（无需手动安装 CUDA Toolkit）。
+- **v0.3.6 紧急性能修复**：阻止 `Parakeet int8` 动态量化模型误走 CUDA（解决跨 PCIe 往返导致识别飙到 `2,297 ms` 与额外显存占用）；修复 `cpu_guard.py` 在未启用核隔离时仍将进程降为 `BELOW_NORMAL_PRIORITY_CLASS` 的问题，并强制 `llama-server.exe` 以正常优先级、`v0.3.1` 极速参数运行（移除 `-b 256 -ub 256` 与 GPU 后端 `-t` 限制，首次 `CUDA 12` 预热超时放宽至 60s）；在高级设置中明确推荐 16GB 显卡使用 **`Qwen2.5-3B Q4`**（仅 ~2.2GB 显存，连打多局不爆显存）。
 
 - **独立无黑框 `NBA2K27-Subtitles.exe` + 比赛控制台**：双击自带金色 `2K` 图标的 **`NBA2K27-Subtitles.exe`** 即可直接打开深色「NBA 2K27 比赛控制台」，**彻底告别黑色终端窗口**（原终端启动/热词/连接日志全部收入控制台内的「系统状态」流）。支持**赛前手选主客队**或**全自动零操作识别对阵**：开打自动在 `logs/games/` 下为每一局单独生成 `日期_时间_客队_vs_主队.log`，连续打多局自动归档换新文件，并后台零停顿把 Parakeet BPE 球星热词精准聚焦到当前交战的两支球队名单！
 - **Phase 2 纯净干声直连（零欢呼干扰 + 负延迟预缓冲）**：内置 48 KB 零依赖 XAudio2.9 只读桥接 DLL（`tools/xaudio2_bridge/xaudio2_9redist.dll`），直接从 NBA 2K27 内部混音管线分离 **`S8` 100% 纯净解说干声**与 **`S5` 100% 纯净现场 DJ / PA 干声**（彻底剥离球馆欢呼、音乐与球鞋摩擦声）；未安装桥接 DLL 时自动无缝回落到 WASAPI 回环监听。

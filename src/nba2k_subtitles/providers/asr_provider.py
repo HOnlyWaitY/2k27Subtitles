@@ -347,7 +347,7 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
                 elif active_dev == "cuda":
                     on_status("Parakeet 语音识别已运行在 RTX 显卡 (CUDA 加速模式，极低 CPU 占用)")
                 else:
-                    on_status(f"Parakeet 语音识别当前运行在 CPU {eff_threads} 线程（如需显卡加速可运行 Enable-GPU-ASR.bat）")
+                    on_status(f"Parakeet 语音识别运行在 CPU {eff_threads} 线程（int8 模型 CPU 速度最快，零显存占用）")
             if active_hw and getattr(recognizer, "hotwords_active", False):
                 self._last_hotwords_key = (tuple(self.config.glossary.active_teams), tuple(active_hw))
             if on_status and getattr(recognizer, "hotwords_active", False):

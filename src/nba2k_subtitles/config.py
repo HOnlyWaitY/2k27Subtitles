@@ -56,8 +56,8 @@ class AsrConfig:
     """Low-latency VAD + Parakeet TDT ASR settings with adaptive noise floor & BPE hotwords."""
 
     model_id: str = "parakeet-tdt-0.6b-v2-int8"
-    # Execution provider for sherpa-onnx Parakeet ASR: "auto" (CUDA if installed, else CPU), "cuda", or "cpu".
-    provider: str = "auto"
+    # Execution provider for sherpa-onnx Parakeet ASR: default "cpu" (int8 model is CPU dynamic-quantized; zero VRAM).
+    provider: str = "cpu"
     # CPU threads when Parakeet runs on CPU (CUDA mode forces 1 lightweight thread).
     num_threads: int = 4
     # Pin subtitle app to the last N logical CPU cores (0 = off; avoid throttling CUDA/LLM latency).

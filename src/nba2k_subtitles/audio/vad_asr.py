@@ -297,19 +297,16 @@ class SherpaParakeetRecognizer:
         hotwords_file: Path | None = None,
         hotwords_score: float = 1.6,
         max_active_paths: int = 2,
-        provider: str = "auto",
+        provider: str = "cpu",
     ) -> None:
         from ..cpu_guard import configure_passive_omp_env
 
-        req_provider = (provider or "auto").strip().lower()
+        req_provider = (provider or "cpu").strip().lower()
         if req_provider not in ("auto", "cuda", "cpu"):
-            req_provider = "auto"
+            req_provider = "cpu"
 
         threads = max(1, min(8, int(num_threads)))
         configure_passive_omp_env(threads)
-        if req_provider in ("auto", "cuda"):
-            register_nvidia_cuda_dlls()
-        import sherpa_onnx
 
         encoder = model_dir / "encoder.int8.onnx"
         decoder = model_dir / "decoder.int8.onnx"
@@ -320,12 +317,20 @@ class SherpaParakeetRecognizer:
             if not f.exists():
                 raise FileNotFoundError(f"Missing Parakeet ASR model file: {f}")
 
+        is_int8_model = encoder.name.lower().endswith(".int8.onnx")
         self.hotwords_active = False
         self.active_provider = "cpu"
         self.cuda_fallback_error = ""
         self._decode_lock = threading.Lock()
         beam_paths = max(2, min(8, int(max_active_paths)))
         has_hotwords = hotwords_file is not None and hotwords_file.is_file() and bpe_vocab.is_file()
+
+        # Never register CUDA DLLs or create a CUDA context for int8 dynamic-quantized models:
+        # running int8 Parakeet on CUDA bounces ops across PCIe (~2.3s vs ~0.25s on CPU) and eats VRAM.
+        allow_cuda_check = (not is_int8_model) and req_provider in ("auto", "cuda")
+        if allow_cuda_check:
+            register_nvidia_cuda_dlls()
+        import sherpa_onnx
 
         def _build_transducer(provider_name: str, use_threads: int) -> tuple[object, bool]:
             if has_hotwords:
@@ -366,8 +371,16 @@ class SherpaParakeetRecognizer:
             )
             return rec, False
 
-        sherpa_ver = str(getattr(sherpa_onnx, "__version__", "")).lower()
-        try_cuda = (req_provider == "cuda") or (req_provider == "auto" and "+cuda" in sherpa_ver)
+        if is_int8_model and req_provider == "cuda":
+            self.cuda_fallback_error = (
+                "Parakeet int8 为 CPU 动态量化模型，走 CUDA 会跨 PCIe 反复拷回反而慢 10 倍，已自动锁定 CPU 模式"
+            )
+            try_cuda = False
+        elif is_int8_model:
+            try_cuda = False
+        else:
+            sherpa_ver = str(getattr(sherpa_onnx, "__version__", "")).lower()
+            try_cuda = (req_provider == "cuda") or (req_provider == "auto" and "+cuda" in sherpa_ver)
 
         if try_cuda:
             try:
