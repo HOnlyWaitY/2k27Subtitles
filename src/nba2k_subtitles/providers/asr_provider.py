@@ -136,6 +136,69 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
                 pass
             self._wasapi_running = False
 
+    def set_wasapi_fallback_enabled(self, enabled: bool) -> None:
+        """Live toggle allowing the user to forbid WASAPI system loopback (no other media captured)."""
+        if self._injected_audio is not None:
+            return
+        self._want_wasapi = bool(enabled)
+        if not enabled:
+            self._stop_wasapi_fallback()
+            if self._on_status:
+                self._on_status("已切换为【仅 2K27 纯净干声模式】：已关闭系统扬声器回环，不再识别其他软件声音")
+        elif self._started and not self._xaudio2_connected:
+            if self._audio is None:
+                try:
+                    self._audio = create_audio_source(self.config.audio)
+                except Exception:
+                    return
+            self._start_wasapi_fallback()
+            if self._on_status:
+                self._on_status("已开启 WASAPI 系统扬声器回环兜底（连上 2K27 干声后会自动休眠）")
+
+    def _diagnose_missing_xaudio2_connection(self) -> str | None:
+        """Inspect running NBA2K27.exe folder to explain why XAudio2 dry stem hasn't connected."""
+        if sys.platform != "win32":
+            return None
+        try:
+            from pathlib import Path
+            import psutil
+
+            target = (self.config.audio.target_process or "NBA2K27.exe").strip().lower()
+            game_dir: Path | None = None
+            for proc in psutil.process_iter(["name", "exe"]):
+                try:
+                    if (proc.info.get("name") or "").lower() == target:
+                        exe_path = proc.info.get("exe")
+                        if exe_path:
+                            game_dir = Path(exe_path).parent
+                        break
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+            if game_dir is None:
+                return None
+
+            dll_path = game_dir / "data" / "xaudio2_9redist.dll"
+            if dll_path.exists():
+                size = dll_path.stat().st_size
+                if size > 200_000:
+                    return (
+                        f"⚠️ 检测到 {self.config.audio.target_process} 正在运行，但 {dll_path.name} 体积为 {size // 1024} KB"
+                        "（仍是官方原版，可能已被 Steam 更新覆盖或未安装桥接 DLL）！"
+                        "请关闭游戏 → 点托盘「一键安装/升级干声桥接 DLL」→ 重启游戏，即可恢复 0.3s 纯净干声。"
+                    )
+            log_path = game_dir / "xaudio2_bridge.log"
+            if log_path.exists():
+                lines = [ln.strip() for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+                if lines:
+                    tail = " | ".join(lines[-2:])
+                    return f"ℹ️ 检测到游戏已加载干声桥接但尚未连管，桥接日志末尾：{tail}"
+            return (
+                f"⚠️ 检测到 {self.config.audio.target_process} 正在运行但未生成 xaudio2_bridge.log，"
+                "如游戏是在安装桥接 DLL 前启动的，请重启一次游戏即可生效。"
+            )
+        except Exception:
+            return None
+
     def _effective_asr_threads(self) -> int:
         req = max(1, int(self.config.asr.num_threads))
         iso = max(0, int(self.config.asr.cpu_isolate_cores))
@@ -385,6 +448,15 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
 
             if not self._xaudio2_connected:
                 self._start_wasapi_fallback()
+        elif want_xaudio2 and self._injected_audio is None:
+            deadline = time.monotonic() + 1.5
+            while not self._xaudio2_connected and time.monotonic() < deadline:
+                time.sleep(0.05)
+
+        if want_xaudio2 and not self._xaudio2_connected and on_status:
+            diag = self._diagnose_missing_xaudio2_connection()
+            if diag:
+                on_status(diag)
 
         if on_status:
             if want_xaudio2 and self._xaudio2_connected:
@@ -395,11 +467,11 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
             elif want_xaudio2 and want_wasapi:
                 cache_n = self.dry_stem_cache_count()
                 on_status(
-                    f"字幕就绪：等待 XAudio2 纯净干声连接（缓存 {cache_n} 条，未连接时自动使用 WASAPI 监听）"
+                    f"字幕就绪：等待 XAudio2 纯净干声连接（缓存 {cache_n} 条；未连上干声前暂用系统扬声器回环，可在控制台勾选「仅收 2K27 纯净干声」禁录其他软件）"
                 )
             elif want_xaudio2:
                 cache_n = self.dry_stem_cache_count()
-                on_status(f"字幕就绪：仅 XAudio2 纯净干声模式（缓存 {cache_n} 条），启动离线 2K27 即自动连接")
+                on_status(f"字幕就绪：仅 XAudio2 纯净干声模式（缓存 {cache_n} 条，已禁录其他软件），启动离线 2K27 即自动连接")
             else:
                 on_status("NBA 2K27 实时解说字幕已就绪，正在监听 WASAPI 音频...")
 

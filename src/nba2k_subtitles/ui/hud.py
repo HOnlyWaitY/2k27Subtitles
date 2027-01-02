@@ -78,8 +78,53 @@ def _apply_win32_click_through(hwnd: int, click_through: bool) -> None:
         pass
 
 
+def _acquire_single_instance_mutex():
+    """Ensure only one HUD/Console instance owns the XAudio2 pipe and llama-server on Windows."""
+    if sys.platform != "win32":
+        return None, True
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        handle = kernel32.CreateMutexW(None, False, "Local\\NBA2K27SubtitlesSingleInstance")
+        ERROR_ALREADY_EXISTS = 183
+        if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+            # Try to restore & foreground the existing Match Console window.
+            try:
+                user32 = ctypes.windll.user32
+                hwnd = user32.FindWindowW(None, "NBA 2K27 比赛控制台 · 单局独立日志与对阵热词")
+                if hwnd:
+                    SW_SHOW = 5
+                    SW_RESTORE = 9
+                    user32.ShowWindow(hwnd, SW_SHOW)
+                    user32.ShowWindow(hwnd, SW_RESTORE)
+                    user32.SetForegroundWindow(hwnd)
+                else:
+                    user32.MessageBoxW(
+                        None,
+                        "NBA 2K27 实时解说字幕已在右下角托盘运行！\n请双击任务栏右下角金色「2K」图标打开比赛控制台，避免重复启动抢占干声管道。",
+                        "NBA 2K27 实时解说中文字幕",
+                        0x40,
+                    )
+            except Exception:
+                pass
+            if handle:
+                kernel32.CloseHandle(handle)
+            return None, False
+        return handle, True
+    except Exception:
+        return None, True
+
+
 def run_hud_app(config: AppConfig, config_path: Path) -> int:
     """Launch the PySide6 dual-lane floating HUD, system tray, and live subtitle pipeline."""
+    _mutex_handle, is_primary = _acquire_single_instance_mutex()
+    if not is_primary:
+        return 0
+
     from ..cpu_guard import apply_background_cpu_policy
 
     apply_background_cpu_policy(config.asr.cpu_isolate_cores)
@@ -950,6 +995,14 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
     quit_action.triggered.connect(_shutdown)
     menu.addAction(quit_action)
 
+    def _on_toggle_xaudio2_only(xaudio2_only: bool) -> None:
+        if isinstance(pipeline.primary_provider, LiveAsrSubtitleProvider):
+            pipeline.primary_provider.set_wasapi_fallback_enabled(not xaudio2_only)
+            console.set_connection_state(
+                pipeline.primary_provider.xaudio2_connected,
+                pipeline.primary_provider.dry_stem_cache_count(),
+            )
+
     app_icon = _make_tray_icon()
     app.setWindowIcon(app_icon)
     console = create_match_console_window(
@@ -959,6 +1012,7 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
         on_open_settings=_open_settings,
         on_toggle_drag=_toggle_drag,
         on_request_quit=_shutdown,
+        on_toggle_xaudio2_only=_on_toggle_xaudio2_only,
         window_icon=app_icon,
     )
     console_holder.append(console)

@@ -1,4 +1,4 @@
-# NBA 2K27 实时解说中文字幕（v0.3.3 独立 EXE 比赛控制台 + CPU 核隔离零卡顿版）
+# NBA 2K27 实时解说中文字幕（v0.3.4 独立 EXE 比赛控制台 + CPU 核隔离零卡顿版）
 
 参考 [Veyra-NRVideo](https://github.com/Likely7/Veyra-NRVideo) 的低延迟实时字幕架构与 HUD 呈现思路，专为 **PC 离线游玩 NBA 2K27（含 MyCareer / 复古赛季）** 打造的纯本地低延迟解说 + 现场 DJ 中文字幕工具。
 

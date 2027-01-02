@@ -40,6 +40,7 @@ def create_match_console_window(
     on_open_settings: Callable[[], None],
     on_toggle_drag: Callable[[bool], None],
     on_request_quit: Callable[[], None],
+    on_toggle_xaudio2_only: Callable[[bool], None] | None = None,
     window_icon=None,
 ):
     """Instantiate and return the PySide6 `MatchConsoleWindow` widget."""
@@ -240,13 +241,22 @@ def create_match_console_window(
             setup_lay.addLayout(team_row)
 
             auto_row = QHBoxLayout()
-            self.auto_check = QCheckBox("全自动分局与识别对阵（开打自动新建日志、识别到两队后自动重命名并聚焦热词）")
+            self.auto_check = QCheckBox("全自动分局与识别对阵（开打自动新建日志并聚焦热词）")
             self.auto_check.setChecked(config.hud.auto_match_session)
             self.auto_check.toggled.connect(self._on_toggle_auto)
             auto_row.addWidget(self.auto_check)
+            auto_row.addSpacing(12)
+
+            self.xaudio2_only_check = QCheckBox("仅收 2K27 纯净干声（禁录其他音乐/视频声音）")
+            self.xaudio2_only_check.setChecked((config.audio.source_mode or "auto").lower() == "xaudio2")
+            self.xaudio2_only_check.setToolTip(
+                "勾选后彻底关闭系统扬声器回环（WASAPI），只接收游戏内 XAudio2 纯净干声，绝不会误翻译浏览器/播放器声音"
+            )
+            self.xaudio2_only_check.toggled.connect(self._on_toggle_xaudio2_only)
+            auto_row.addWidget(self.xaudio2_only_check)
             auto_row.addStretch(1)
 
-            self.open_on_start_check = QCheckBox("下次启动时自动显示控制台")
+            self.open_on_start_check = QCheckBox("启动时显示控制台")
             self.open_on_start_check.setChecked(config.hud.open_console_on_start)
             self.open_on_start_check.toggled.connect(self._on_toggle_open_on_start)
             auto_row.addWidget(self.open_on_start_check)
@@ -378,6 +388,12 @@ def create_match_console_window(
             config.hud.open_console_on_start = checked
             config.save(config_path)
 
+        def _on_toggle_xaudio2_only(self, checked: bool) -> None:
+            config.audio.source_mode = "xaudio2" if checked else "auto"
+            config.save(config_path)
+            if on_toggle_xaudio2_only is not None:
+                on_toggle_xaudio2_only(checked)
+
         def _on_filter_changed(self) -> None:
             self._filter_mode = str(self.filter_combo.currentData() or "all")
 
@@ -393,8 +409,15 @@ def create_match_console_window(
                     "border: 1px solid rgba(34, 197, 94, 0.45); border-radius: 10px;"
                     "padding: 3px 10px; font-size: 12px; font-weight: 600;"
                 )
+            elif (config.audio.source_mode or "auto").lower() == "xaudio2":
+                self.conn_badge.setText(f"● 等待 2K27 干声连接（已禁录其他软件 · 缓存 {cache_count} 条）")
+                self.conn_badge.setStyleSheet(
+                    "color: #38BDF8; background-color: rgba(56, 189, 248, 0.14);"
+                    "border: 1px solid rgba(56, 189, 248, 0.45); border-radius: 10px;"
+                    "padding: 3px 10px; font-size: 12px; font-weight: 600;"
+                )
             else:
-                self.conn_badge.setText(f"● 等待游戏连接（WASAPI 兜底 · 缓存 {cache_count} 条）")
+                self.conn_badge.setText(f"● 未连干声 · 当前为系统扬声器回环（会收其他软件 · 缓存 {cache_count} 条）")
                 self.conn_badge.setStyleSheet(
                     "color: #FCD34D; background-color: rgba(245, 158, 11, 0.14);"
                     "border: 1px solid rgba(245, 158, 11, 0.4); border-radius: 10px;"

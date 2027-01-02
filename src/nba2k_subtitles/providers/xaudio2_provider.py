@@ -734,7 +734,7 @@ def feed_binary_stream(
 
 
 def _build_permissive_pipe_security():
-    """Build a local Win32 SECURITY_ATTRIBUTES (NULL DACL) so elevated/non-elevated NBA2K27.exe can always connect."""
+    """Build a local Win32 SECURITY_ATTRIBUTES (NULL DACL) with explicit 64-bit ctypes signatures."""
     try:
         import ctypes
         from ctypes import wintypes
@@ -747,10 +747,20 @@ def _build_permissive_pipe_security():
             ]
 
         advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        advapi32.InitializeSecurityDescriptor.argtypes = [wintypes.LPVOID, wintypes.DWORD]
+        advapi32.InitializeSecurityDescriptor.restype = wintypes.BOOL
+        advapi32.SetSecurityDescriptorDacl.argtypes = [
+            wintypes.LPVOID,
+            wintypes.BOOL,
+            wintypes.LPVOID,
+            wintypes.BOOL,
+        ]
+        advapi32.SetSecurityDescriptorDacl.restype = wintypes.BOOL
+
         sd_buf = ctypes.create_string_buffer(64)
-        if not advapi32.InitializeSecurityDescriptor(sd_buf, 1):
+        if not advapi32.InitializeSecurityDescriptor(ctypes.byref(sd_buf), 1):
             return None, None
-        if not advapi32.SetSecurityDescriptorDacl(sd_buf, True, None, False):
+        if not advapi32.SetSecurityDescriptorDacl(ctypes.byref(sd_buf), True, None, False):
             return None, None
         sa = SECURITY_ATTRIBUTES()
         sa.nLength = ctypes.sizeof(SECURITY_ATTRIBUTES)
@@ -859,22 +869,45 @@ class XAudio2NamedPipeBridge:
         ERROR_PIPE_CONNECTED = 535
         INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
         sec_attr, _sd_keepalive = _build_permissive_pipe_security()
-        sec_ptr = ctypes.byref(sec_attr) if sec_attr is not None else None
+        use_custom_sd = sec_attr is not None
+        last_pipe_err = 0
 
         while not self._stop_event.is_set():
+            sec_ptr = ctypes.byref(sec_attr) if (use_custom_sd and sec_attr is not None) else None
             handle = kernel32.CreateNamedPipeW(
                 self.pipe_name,
                 PIPE_ACCESS_INBOUND,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                1,
+                4,
                 0,
                 262144,
                 0,
                 sec_ptr,
             )
+            if (handle == INVALID_HANDLE_VALUE or not handle) and use_custom_sd:
+                # Immediately fall back to default Windows security descriptor if custom SD is rejected.
+                use_custom_sd = False
+                handle = kernel32.CreateNamedPipeW(
+                    self.pipe_name,
+                    PIPE_ACCESS_INBOUND,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    4,
+                    0,
+                    262144,
+                    0,
+                    None,
+                )
             if handle == INVALID_HANDLE_VALUE or not handle:
+                err = ctypes.get_last_error()
+                if err != last_pipe_err:
+                    last_pipe_err = err
+                    if self._on_status:
+                        self._on_status(
+                            f"⚠️ XAudio2 命名管道创建失败 (Win32 err={err})，请检查是否已有另一个字幕实例在后台运行"
+                        )
                 time.sleep(0.5)
                 continue
+            last_pipe_err = 0
 
             try:
                 ok = kernel32.ConnectNamedPipe(handle, None)
