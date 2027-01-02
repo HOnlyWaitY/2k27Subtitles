@@ -94,8 +94,11 @@ def _cmd_doctor(cfg: AppConfig, _args: argparse.Namespace) -> int:
     print(f"Glossary:    {cfg.resolved_glossary_path()} (exists={cfg.resolved_glossary_path().exists()})")
     print(f"Audio mode:  {cfg.audio.source_mode} (PA/DJ={cfg.audio.enable_pa_channel}, dry_cache={cfg.audio.enable_dry_stem_cache})")
     print(f"XAudio2 DLL: {bridge_dll} (exists={bridge_dll.exists()})")
+    from .audio.vad_asr import detect_sherpa_cuda_available
+
     print(f"Display:     {cfg.hud.display_mode} (PA HUD={cfg.hud.show_pa_hud})")
-    print(f"LLM preset:  {cfg.translation.model_preset} / runtime={cfg.translation.runtime_backend}")
+    print(f"ASR device:  provider={cfg.asr.provider} (sherpa_cuda_wheel={detect_sherpa_cuda_available()})")
+    print(f"LLM preset:  {cfg.translation.model_preset} / backend={cfg.translation.runtime_backend} / ngl={cfg.translation.gpu_layers}")
     for mod in ("numpy", "scipy", "httpx", "sherpa_onnx", "PySide6", "pyaudiowpatch", "psutil"):
         try:
             __import__(mod)

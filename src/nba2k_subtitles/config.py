@@ -56,10 +56,12 @@ class AsrConfig:
     """Low-latency VAD + Parakeet TDT ASR settings with adaptive noise floor & BPE hotwords."""
 
     model_id: str = "parakeet-tdt-0.6b-v2-int8"
-    # 2 CPU threads on isolated tail cores keeps Parakeet ~180ms (still 2s ahead of 2K pre-buffer) with zero game stutter.
-    num_threads: int = 2
-    # Pin subtitle app + llama-server to the last N logical CPU cores (E-cores on Intel) so NBA 2K27 cores stay 100% free (0=off).
-    cpu_isolate_cores: int = 2
+    # Execution provider for sherpa-onnx Parakeet ASR: "auto" (CUDA if installed, else CPU), "cuda", or "cpu".
+    provider: str = "auto"
+    # CPU threads when Parakeet runs on CPU (CUDA mode forces 1 lightweight thread).
+    num_threads: int = 4
+    # Pin subtitle app to the last N logical CPU cores (0 = off; avoid throttling CUDA/LLM latency).
+    cpu_isolate_cores: int = 0
     # Enable native sherpa-onnx Parakeet BPE hotword biasing (loaded from active season roster).
     use_hotwords: bool = True
     hotwords_score: float = 1.6

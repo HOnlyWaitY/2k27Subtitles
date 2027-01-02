@@ -129,10 +129,8 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
 
     apply_background_cpu_policy(config.asr.cpu_isolate_cores)
     from PySide6.QtCore import (
-        QEasingCurve,
         QObject,
         QPoint,
-        QPropertyAnimation,
         Qt,
         QTimer,
         Signal,
@@ -148,7 +146,6 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
         QFileDialog,
         QFormLayout,
         QFrame,
-        QGraphicsDropShadowEffect,
         QHBoxLayout,
         QLabel,
         QLineEdit,
@@ -209,7 +206,7 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             self.setWindowTitle(title)
             self.setAttribute(Qt.WA_TranslucentBackground, True)
             self.setAttribute(Qt.WA_ShowWithoutActivating, True)
-            self.setWindowOpacity(0.0)
+            self.setWindowOpacity(1.0)
             self._apply_window_flags()
 
             outer = QVBoxLayout(self)
@@ -241,16 +238,12 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             text_col.setSpacing(3)
 
             # Strict single-line labels (setWordWrap(False)) prevent chaotic wrapping.
+            # Avoid QGraphicsDropShadowEffect & opacity animations so DX12 MPO / DWM stay stutter-free.
             self.primary_label = QLabel("", self.card)
             self.primary_label.setWordWrap(False)
             self.primary_label.setTextFormat(Qt.PlainText)
             self.primary_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
             self.primary_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-            shadow = QGraphicsDropShadowEffect(self.primary_label)
-            shadow.setBlurRadius(5)
-            shadow.setOffset(0, 1)
-            shadow.setColor(QColor(0, 0, 0, 220))
-            self.primary_label.setGraphicsEffect(shadow)
             text_col.addWidget(self.primary_label)
 
             self.secondary_label = QLabel("", self.card)
@@ -269,11 +262,6 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             card_layout.addWidget(self.meta_label)
 
             outer.addWidget(self.card)
-
-            # Animate top-level windowOpacity instead of a nested QGraphicsOpacityEffect
-            # to avoid Qt6 QPainter conflicts with primary_label's drop shadow.
-            self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
-            self._fade_anim.setEasingCurve(QEasingCurve.OutCubic)
 
             self._hide_timer = QTimer(self)
             self._hide_timer.setSingleShot(True)
@@ -426,7 +414,8 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             cy = geom.y() + int(geom.height() * ay)
             x = max(geom.x() + 16, min(geom.right() - w - 16, cx - w // 2))
             y = max(geom.y() + 16, min(geom.bottom() - h - 16, cy - h // 2))
-            self.move(x, y)
+            if (x, y) != (self.x(), self.y()):
+                self.move(x, y)
 
         def save_anchor_position(self) -> None:
             screen = QApplication.primaryScreen()
@@ -506,27 +495,21 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             self.adjustSize()
             self.reposition_from_config()
 
+            if self.windowOpacity() != 1.0:
+                self.setWindowOpacity(1.0)
             if not self.isVisible():
                 self.show()
                 _apply_win32_click_through(int(self.winId()), not self._unlocked)
 
             self._has_content = True
-            self._fade_anim.stop()
-            self._fade_anim.setDuration(120)
-            self._fade_anim.setStartValue(self.windowOpacity())
-            self._fade_anim.setEndValue(1.0)
-            self._fade_anim.start()
             self._hide_timer.start(int(max(1.5, duration_s) * 1000))
 
         def _fade_out(self) -> None:
             if self._unlocked:
                 return
             self._has_content = False
-            self._fade_anim.stop()
-            self._fade_anim.setDuration(220)
-            self._fade_anim.setStartValue(self.windowOpacity())
-            self._fade_anim.setEndValue(0.0)
-            self._fade_anim.start()
+            # Hide completely between cues so no invisible topmost layered window blocks DX12 MPO.
+            self.hide()
 
         def mousePressEvent(self, event) -> None:  # noqa: N802
             if self._unlocked and event.button() == Qt.LeftButton:
@@ -563,11 +546,13 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             self._orig_source_mode = cfg.audio.source_mode
             self._orig_dry_cache = cfg.audio.enable_dry_stem_cache
             self._orig_model_preset = cfg.translation.model_preset
+            self._orig_runtime_backend = cfg.translation.runtime_backend
             self._orig_gpu_layers = int(cfg.translation.gpu_layers)
+            self._orig_asr_provider = cfg.asr.provider
             self._orig_cpu_isolate = int(cfg.asr.cpu_isolate_cores)
             self._orig_asr_threads = int(cfg.asr.num_threads)
             self.setWindowTitle("NBA 2K27 实时字幕设置")
-            self.setMinimumWidth(540)
+            self.setMinimumWidth(560)
 
             layout = QVBoxLayout(self)
             form = QFormLayout()
@@ -667,6 +652,15 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
                 self.model_combo.setCurrentIndex(m_idx)
             form.addRow("本地翻译模型:", self.model_combo)
 
+            self.runtime_combo = QComboBox()
+            self.runtime_combo.addItem("Vulkan GPU（默认，通用独显免依赖）", "vulkan")
+            self.runtime_combo.addItem("NVIDIA CUDA 12 GPU（RTX 独立计算队列，减少与 DX12 抢显卡）", "cuda12")
+            self.runtime_combo.addItem("仅 CPU（完全不占显卡，适合排查显卡卡顿）", "cpu")
+            rt_idx = self.runtime_combo.findData(cfg.translation.runtime_backend)
+            if rt_idx >= 0:
+                self.runtime_combo.setCurrentIndex(rt_idx)
+            form.addRow("翻译引擎后端:", self.runtime_combo)
+
             self.gpu_layers_spin = QSpinBox()
             self.gpu_layers_spin.setRange(0, 99)
             self.gpu_layers_spin.setValue(max(0, min(99, int(cfg.translation.gpu_layers))))
@@ -675,21 +669,30 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             )
             form.addRow("GPU 显存卸载层数 (0~99):", self.gpu_layers_spin)
 
+            self.asr_provider_combo = QComboBox()
+            self.asr_provider_combo.addItem("自动（已装 CUDA 包用显卡，否则用 CPU）", "auto")
+            self.asr_provider_combo.addItem("NVIDIA RTX 显卡 (CUDA 加速，需先运行 Enable-GPU-ASR.bat)", "cuda")
+            self.asr_provider_combo.addItem("仅 CPU（不占显卡，显卡高负载时推荐）", "cpu")
+            ap_idx = self.asr_provider_combo.findData(cfg.asr.provider)
+            if ap_idx >= 0:
+                self.asr_provider_combo.setCurrentIndex(ap_idx)
+            form.addRow("语音识别设备:", self.asr_provider_combo)
+
             self.cpu_isolate_spin = QSpinBox()
             self.cpu_isolate_spin.setRange(0, 8)
             self.cpu_isolate_spin.setValue(max(0, min(8, int(cfg.asr.cpu_isolate_cores))))
             self.cpu_isolate_spin.setToolTip(
-                "推荐 2：将字幕进程和翻译引擎锁死在最后 2 个逻辑核（Intel 小核/尾核），彻底杜绝 CPU 占满导致游戏卡顿；0 = 不限制"
+                "默认 0 = 不限制（推荐，避免拖慢延迟）；仅在纯 CPU 推理且 CPU 持续 100% 满载时再设为 4~6"
             )
-            form.addRow("CPU 物理核心隔离核数 (推荐 2):", self.cpu_isolate_spin)
+            form.addRow("CPU 物理核心隔离核数 (0=不限制):", self.cpu_isolate_spin)
 
             self.asr_threads_spin = QSpinBox()
             self.asr_threads_spin.setRange(1, 8)
             self.asr_threads_spin.setValue(max(1, min(8, int(cfg.asr.num_threads))))
             self.asr_threads_spin.setToolTip(
-                "推荐 2：开启核心隔离时会自动封顶不超过隔离核数，防止语音识别瞬间拉满整颗 CPU"
+                "Parakeet 运行在 CPU 时的线程数（推荐 4）；CUDA 显卡模式会自动固定为 1 轻量线程"
             )
-            form.addRow("语音识别 CPU 线程数 (推荐 2):", self.asr_threads_spin)
+            form.addRow("语音识别 CPU 线程数 (推荐 4):", self.asr_threads_spin)
 
             layout.addLayout(form)
 
@@ -759,7 +762,9 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
             self.cfg.audio.enable_dry_stem_cache = self.dry_cache_check.isChecked()
             self.cfg.audio.device = str(self.device_combo.currentData())
             self.cfg.translation.model_preset = str(self.model_combo.currentData())
+            self.cfg.translation.runtime_backend = str(self.runtime_combo.currentData())
             self.cfg.translation.gpu_layers = int(self.gpu_layers_spin.value())
+            self.cfg.asr.provider = str(self.asr_provider_combo.currentData())
             self.cfg.asr.cpu_isolate_cores = int(self.cpu_isolate_spin.value())
             self.cfg.asr.num_threads = int(self.asr_threads_spin.value())
             chosen_season = str(self.season_combo.currentData())
@@ -781,14 +786,17 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
                 self.cfg.audio.source_mode != self._orig_source_mode
                 or self.cfg.audio.enable_dry_stem_cache != self._orig_dry_cache
                 or self.cfg.translation.model_preset != self._orig_model_preset
+                or self.cfg.translation.runtime_backend != self._orig_runtime_backend
                 or int(self.cfg.translation.gpu_layers) != self._orig_gpu_layers
+                or self.cfg.asr.provider != self._orig_asr_provider
                 or int(self.cfg.asr.cpu_isolate_cores) != self._orig_cpu_isolate
                 or int(self.cfg.asr.num_threads) != self._orig_asr_threads
             ):
                 QMessageBox.information(
                     self,
                     "引擎设置已保存",
-                    "CPU 隔离 / 线程数 / 模型 / 音频源设置已保存，重启字幕程序后生效。",
+                    "翻译后端 / 语音识别设备 / 模型 / 音频源设置已保存，重启字幕程序后生效。\n"
+                    "若刚切换为 CUDA 12 或新模型，下次启动时会自动检测并下载对应运行库/模型。",
                 )
             self.accept()
 
@@ -949,6 +957,30 @@ def run_hud_app(config: AppConfig, config_path: Path) -> int:
     uninstall_bridge_action = QAction("一键卸载干声桥接（恢复官方原版）...", bridge_menu)
     uninstall_bridge_action.triggered.connect(lambda: _launch_bridge_script("Uninstall-XAudio2-Bridge.bat"))
     bridge_menu.addAction(uninstall_bridge_action)
+
+    def _launch_gpu_asr_script() -> None:
+        script_path = project_root() / "Enable-GPU-ASR.bat"
+        if not script_path.exists():
+            QMessageBox.warning(
+                None,
+                "未找到加速脚本",
+                f"找不到脚本文件：\n{script_path}\n\n请确认已解压完整发布包。",
+            )
+            return
+        if sys.platform == "win32":
+            try:
+                subprocess.Popen(
+                    ["cmd", "/c", "start", "", str(script_path)],
+                    cwd=str(project_root()),
+                )
+            except Exception as exc:
+                QMessageBox.warning(None, "启动脚本失败", f"无法运行 Enable-GPU-ASR.bat：{exc}")
+        else:
+            QMessageBox.information(None, "仅限 Windows", f"请在 Windows 下双击运行：\n{script_path}")
+
+    gpu_asr_action = QAction("开启 RTX 显卡 GPU 语音识别加速 (Enable-GPU-ASR.bat)...", menu)
+    gpu_asr_action.triggered.connect(_launch_gpu_asr_script)
+    menu.addAction(gpu_asr_action)
 
     def _show_error_details() -> None:
         msg = last_error[0] or "当前没有启动报错。"

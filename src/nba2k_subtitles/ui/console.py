@@ -437,7 +437,8 @@ def create_match_console_window(
                 f"<span style='color:#34D399;font-weight:600;'>[系统]</span> "
                 f"<span style='color:#CBD5E1;font-size:12px;'>{msg_html}</span>"
             )
-            self.feed.moveCursor(QTextCursor.End)
+            if self.isVisible() and not self.isMinimized():
+                self.feed.moveCursor(QTextCursor.End)
 
         def update_session(self, snap: MatchSessionSnapshot) -> None:
             if snap.active and snap.game_seq > 0 and snap.game_seq != self._seen_game_seq:
@@ -520,7 +521,8 @@ def create_match_console_window(
                 f"<span style='color:{badge_color};font-size:11px;font-family:Consolas,monospace;'>({badge})</span><br/>"
                 f"<span style='color:#71717A;font-size:12px;'>&nbsp;&nbsp;&nbsp;&nbsp;{en_html}</span>"
             )
-            self.feed.moveCursor(QTextCursor.End)
+            if self.isVisible() and not self.isMinimized():
+                self.feed.moveCursor(QTextCursor.End)
 
         def force_close(self) -> None:
             self._force_close = True

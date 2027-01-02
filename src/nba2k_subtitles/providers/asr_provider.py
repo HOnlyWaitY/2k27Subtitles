@@ -238,6 +238,7 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
                     hotwords_file=hw_file,
                     hotwords_score=self.config.asr.hotwords_score,
                     max_active_paths=self.config.asr.max_active_paths,
+                    provider=self.config.asr.provider,
                 )
                 with self._reload_lock:
                     if gen != self._reload_gen or not self._started:
@@ -326,7 +327,7 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
             if on_status:
                 seasons = ",".join(self.glossary.loaded_seasons) or "基础词典"
                 on_status(
-                    f"正在加载 Parakeet TDT 0.6B ASR 模型（CPU {eff_threads} 线程 / beam={self.config.asr.max_active_paths}，赛季词库：{seasons}）..."
+                    f"正在加载 Parakeet TDT 0.6B ASR 模型（provider={self.config.asr.provider} / beam={self.config.asr.max_active_paths}，赛季词库：{seasons}）..."
                 )
             recognizer = SherpaParakeetRecognizer(
                 model_dir=paths.parakeet_dir,
@@ -334,7 +335,19 @@ class LiveAsrSubtitleProvider(SubtitleProvider):
                 hotwords_file=hotwords_file,
                 hotwords_score=self.config.asr.hotwords_score,
                 max_active_paths=self.config.asr.max_active_paths,
+                provider=self.config.asr.provider,
             )
+            active_dev = getattr(recognizer, "active_provider", "cpu")
+            fallback_err = getattr(recognizer, "cuda_fallback_error", "")
+            if on_status:
+                if fallback_err:
+                    on_status(
+                        f"⚠️ Parakeet CUDA 启动失败，已自动回落到 CPU {eff_threads} 线程（{fallback_err[:120]}）"
+                    )
+                elif active_dev == "cuda":
+                    on_status("Parakeet 语音识别已运行在 RTX 显卡 (CUDA 加速模式，极低 CPU 占用)")
+                else:
+                    on_status(f"Parakeet 语音识别当前运行在 CPU {eff_threads} 线程（如需显卡加速可运行 Enable-GPU-ASR.bat）")
             if active_hw and getattr(recognizer, "hotwords_active", False):
                 self._last_hotwords_key = (tuple(self.config.glossary.active_teams), tuple(active_hw))
             if on_status and getattr(recognizer, "hotwords_active", False):

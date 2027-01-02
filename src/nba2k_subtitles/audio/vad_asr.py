@@ -13,9 +13,13 @@ Architecture follows Veyra-NRVideo's `AsrWorker.cpp` smart utterance cutting:
 from __future__ import annotations
 
 from collections import deque
+import ctypes
+import os
 from pathlib import Path
 import queue
 import re
+import sys
+import sysconfig
 import threading
 import time
 from typing import Callable, Protocol
@@ -183,21 +187,128 @@ class SherpaSileroVad:
         self._vad.reset()
 
 
+_CUDA_DLL_DIR_HANDLES: list = []
+_CUDA_DLLS_REGISTERED = False
+_CUDA_PRELOAD_DLLS = (
+    "cudart64_12.dll",
+    "cublasLt64_12.dll",
+    "cublas64_12.dll",
+    "cufft64_11.dll",
+    "curand64_10.dll",
+    "nvrtc64_120_0.dll",
+    "cudnn64_9.dll",
+    "cudnn_ops64_9.dll",
+    "cudnn_cnn64_9.dll",
+)
+
+
+def register_nvidia_cuda_dlls() -> list[Path]:
+    """Discover pip-installed `nvidia/*/bin|lib` CUDA 12 + cuDNN 9 DLL folders on Windows."""
+    global _CUDA_DLLS_REGISTERED
+    if sys.platform != "win32":
+        return []
+    if _CUDA_DLLS_REGISTERED:
+        return []
+
+    search_roots: list[Path] = []
+    seen_roots: set[str] = set()
+    candidates = list(sys.path)
+    try:
+        paths = sysconfig.get_paths()
+        for key in ("purelib", "platlib"):
+            if paths.get(key):
+                candidates.append(paths[key])
+    except Exception:
+        pass
+
+    for raw in candidates:
+        if not raw:
+            continue
+        p = Path(raw)
+        if not p.is_dir():
+            continue
+        key = str(p.resolve()).lower()
+        if key in seen_roots:
+            continue
+        seen_roots.add(key)
+        nv_dir = p / "nvidia"
+        if nv_dir.is_dir():
+            search_roots.append(nv_dir)
+
+    dll_dirs: list[Path] = []
+    seen_dirs: set[str] = set()
+    for nv_dir in search_roots:
+        for sub in ("bin", "lib"):
+            for found in sorted(nv_dir.glob(f"*/{sub}")):
+                if found.is_dir():
+                    dkey = str(found.resolve()).lower()
+                    if dkey not in seen_dirs:
+                        seen_dirs.add(dkey)
+                        dll_dirs.append(found)
+
+    if dll_dirs:
+        add_dll_dir = getattr(os, "add_dll_directory", None)
+        path_parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+        lower_parts = {p.lower() for p in path_parts}
+        for d in dll_dirs:
+            ds = str(d)
+            if add_dll_dir is not None:
+                try:
+                    _CUDA_DLL_DIR_HANDLES.append(add_dll_dir(ds))
+                except OSError:
+                    pass
+            if ds.lower() not in lower_parts:
+                path_parts.insert(0, ds)
+                lower_parts.add(ds.lower())
+        os.environ["PATH"] = os.pathsep.join(path_parts)
+
+        for dll_name in _CUDA_PRELOAD_DLLS:
+            for d in dll_dirs:
+                dll_path = d / dll_name
+                if dll_path.is_file():
+                    try:
+                        ctypes.CDLL(str(dll_path))
+                    except OSError:
+                        pass
+                    break
+
+    _CUDA_DLLS_REGISTERED = True
+    return dll_dirs
+
+
+def detect_sherpa_cuda_available() -> bool:
+    """Return True if the installed `sherpa_onnx` wheel is compiled with CUDA support."""
+    try:
+        register_nvidia_cuda_dlls()
+        import sherpa_onnx
+
+        return "+cuda" in str(getattr(sherpa_onnx, "__version__", "")).lower()
+    except Exception:
+        return False
+
+
 class SherpaParakeetRecognizer:
-    """Wrapper over sherpa-onnx Parakeet TDT 0.6B v2 (int8) with optional BPE hotwords."""
+    """Wrapper over sherpa-onnx Parakeet TDT 0.6B v2 (int8) with CUDA support & optional BPE hotwords."""
 
     def __init__(
         self,
         model_dir: Path,
-        num_threads: int = 2,
+        num_threads: int = 4,
         hotwords_file: Path | None = None,
         hotwords_score: float = 1.6,
         max_active_paths: int = 2,
+        provider: str = "auto",
     ) -> None:
         from ..cpu_guard import configure_passive_omp_env
 
+        req_provider = (provider or "auto").strip().lower()
+        if req_provider not in ("auto", "cuda", "cpu"):
+            req_provider = "auto"
+
         threads = max(1, min(8, int(num_threads)))
         configure_passive_omp_env(threads)
+        if req_provider in ("auto", "cuda"):
+            register_nvidia_cuda_dlls()
         import sherpa_onnx
 
         encoder = model_dir / "encoder.int8.onnx"
@@ -210,46 +321,65 @@ class SherpaParakeetRecognizer:
                 raise FileNotFoundError(f"Missing Parakeet ASR model file: {f}")
 
         self.hotwords_active = False
+        self.active_provider = "cpu"
+        self.cuda_fallback_error = ""
         self._decode_lock = threading.Lock()
         beam_paths = max(2, min(8, int(max_active_paths)))
+        has_hotwords = hotwords_file is not None and hotwords_file.is_file() and bpe_vocab.is_file()
 
-        if hotwords_file is not None and hotwords_file.is_file() and bpe_vocab.is_file():
+        def _build_transducer(provider_name: str, use_threads: int) -> tuple[object, bool]:
+            if has_hotwords:
+                try:
+                    rec = sherpa_onnx.OfflineRecognizer.from_transducer(
+                        encoder=str(encoder),
+                        decoder=str(decoder),
+                        joiner=str(joiner),
+                        tokens=str(tokens),
+                        num_threads=use_threads,
+                        sample_rate=16000,
+                        feature_dim=80,
+                        decoding_method="modified_beam_search",
+                        max_active_paths=beam_paths,
+                        modeling_unit="bpe",
+                        bpe_vocab=str(bpe_vocab),
+                        hotwords_file=str(hotwords_file),
+                        hotwords_score=float(hotwords_score),
+                        model_type="nemo_transducer",
+                        provider=provider_name,
+                    )
+                    return rec, True
+                except Exception:
+                    # Try greedy_search on the SAME provider; if that also fails on cuda,
+                    # let the outer CUDA handler capture the error and fall back to CPU.
+                    pass
+            rec = sherpa_onnx.OfflineRecognizer.from_transducer(
+                encoder=str(encoder),
+                decoder=str(decoder),
+                joiner=str(joiner),
+                tokens=str(tokens),
+                num_threads=use_threads,
+                sample_rate=16000,
+                feature_dim=80,
+                decoding_method="greedy_search",
+                model_type="nemo_transducer",
+                provider=provider_name,
+            )
+            return rec, False
+
+        sherpa_ver = str(getattr(sherpa_onnx, "__version__", "")).lower()
+        try_cuda = (req_provider == "cuda") or (req_provider == "auto" and "+cuda" in sherpa_ver)
+
+        if try_cuda:
             try:
-                self._recognizer = sherpa_onnx.OfflineRecognizer.from_transducer(
-                    encoder=str(encoder),
-                    decoder=str(decoder),
-                    joiner=str(joiner),
-                    tokens=str(tokens),
-                    num_threads=threads,
-                    sample_rate=16000,
-                    feature_dim=80,
-                    decoding_method="modified_beam_search",
-                    max_active_paths=beam_paths,
-                    modeling_unit="bpe",
-                    bpe_vocab=str(bpe_vocab),
-                    hotwords_file=str(hotwords_file),
-                    hotwords_score=float(hotwords_score),
-                    model_type="nemo_transducer",
-                    provider="cpu",
-                )
-                self.hotwords_active = True
+                self._recognizer, self.hotwords_active = _build_transducer("cuda", 1)
+                self.active_provider = "cuda"
                 return
-            except Exception:
-                # Safe fallback to greedy_search if hotword decoding ever fails.
+            except Exception as exc:
+                self.cuda_fallback_error = str(exc)
                 self.hotwords_active = False
 
-        self._recognizer = sherpa_onnx.OfflineRecognizer.from_transducer(
-            encoder=str(encoder),
-            decoder=str(decoder),
-            joiner=str(joiner),
-            tokens=str(tokens),
-            num_threads=threads,
-            sample_rate=16000,
-            feature_dim=80,
-            decoding_method="greedy_search",
-            model_type="nemo_transducer",
-            provider="cpu",
-        )
+        self._recognizer, self.hotwords_active = _build_transducer("cpu", threads)
+        self.active_provider = "cpu"
 
     def decode(self, samples: np.ndarray, sample_rate: int = 16000) -> str:
         with self._decode_lock:

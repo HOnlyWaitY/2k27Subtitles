@@ -115,13 +115,13 @@ class ManagedLlamaServer:
             return None
 
     def build_command(self, gpu_choice: tuple[str, str] | None = None) -> list[str]:
-        """Build low-CPU-footprint llama-server command (`-t 2 -tb 2 --poll 0`, lean ctx/batch)."""
+        """Build lean low-latency llama-server command (normal priority, no --poll 0 timer sleep)."""
         gpu_layers = 0 if self.config.runtime_backend == "cpu" else int(self.config.gpu_layers)
         # Single-sentence translation (context_turns=0) needs <220 tokens; cap at 512 even on old config.json.
         raw_ctx = max(512, int(self.config.context_size))
         ctx_sz = min(raw_ctx, 512) if int(self.config.context_turns) == 0 else raw_ctx
-        # Cap ggml CPU threads (2 when GPU-offloaded, or isolated core count) and disable spin-wait (--poll 0).
-        cpu_threads = 2 if gpu_layers > 0 else max(2, self.cpu_isolate_cores or 2)
+        # Keep lean ggml CPU threads (2 when GPU-offloaded, or 4/isolated count on CPU backend).
+        cpu_threads = 2 if gpu_layers > 0 else max(2, self.cpu_isolate_cores or 4)
         if self.cpu_isolate_cores > 0:
             cpu_threads = min(cpu_threads, self.cpu_isolate_cores)
         cmd = [
@@ -142,8 +142,6 @@ class ManagedLlamaServer:
             str(cpu_threads),
             "-tb",
             str(cpu_threads),
-            "--poll",
-            "0",
             "-ngl",
             str(gpu_layers),
             "-np",
@@ -157,9 +155,7 @@ class ManagedLlamaServer:
         return cmd
 
     def start(self, on_status: StatusCallback | None = None, timeout_s: float = 45.0) -> str:
-        """Start llama-server, pin to background CPU cores, wait for `/health`, and warm up GPU shaders."""
-        from ..cpu_guard import apply_background_cpu_policy
-
+        """Start llama-server at normal priority, wait for `/health`, and warm up GPU shaders."""
         if self.running:
             return self.base_url
         if not self.executable.exists():
@@ -180,7 +176,7 @@ class ManagedLlamaServer:
 
         if on_status:
             on_status(
-                f"正在启动本地翻译引擎 ({self.model_path.name}, ngl={gpu_layers}, poll=0, t={cmd[cmd.index('-t') + 1]})..."
+                f"正在启动本地翻译引擎 ({self.model_path.name}, backend={self.config.runtime_backend}, ngl={gpu_layers}, t={cmd[cmd.index('-t') + 1]})..."
             )
 
         kwargs: dict = {
@@ -190,13 +186,10 @@ class ManagedLlamaServer:
         }
         if sys.platform == "win32":
             create_no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            below_normal = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
-            kwargs["creationflags"] = create_no_win | below_normal
+            kwargs["creationflags"] = create_no_win
 
         self._stderr_tail.clear()
         self._proc = subprocess.Popen(cmd, **kwargs)
-        if sys.platform == "win32" and getattr(self._proc, "_handle", None):
-            apply_background_cpu_policy(self.cpu_isolate_cores, process_handle=int(self._proc._handle))
         self._stderr_thread = threading.Thread(
             target=self._drain_stderr,
             name="llama-server-stderr",

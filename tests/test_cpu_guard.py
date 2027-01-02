@@ -1,9 +1,13 @@
-"""Unit tests for CPU core isolation, llama-server --poll 0 / -t flags, and migrated config thread capping."""
+"""Unit tests for CPU core isolation, llama-server lean command, CUDA wheel picker, and CUDA->CPU ASR fallback."""
 
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
+import sys
+import types
 
+from nba2k_subtitles.audio.vad_asr import SherpaParakeetRecognizer
 from nba2k_subtitles.config import AppConfig, AsrConfig, TranslationConfig
 from nba2k_subtitles.cpu_guard import compute_cpu_isolation_plan
 from nba2k_subtitles.providers.asr_provider import LiveAsrSubtitleProvider
@@ -30,7 +34,7 @@ def test_cpu_isolation_plan_pins_tail_cores_and_reserves_game_cores() -> None:
     assert compute_cpu_isolation_plan(isolate_cores=0, total_cpus=16).enabled is False
 
 
-def test_llama_server_build_command_disables_spin_poll_and_caps_threads_and_ctx() -> None:
+def test_llama_server_build_command_removes_poll_sleep_and_caps_ctx() -> None:
     # Simulate an old copied config.json with context_size=1024
     cfg = TranslationConfig(context_size=1024, context_turns=0, gpu_layers=99)
     srv = ManagedLlamaServer(
@@ -47,7 +51,7 @@ def test_llama_server_build_command_disables_spin_poll_and_caps_threads_and_ctx(
     assert cmd[cmd.index("-ub") + 1] == "256"
     assert cmd[cmd.index("-t") + 1] == "2"
     assert cmd[cmd.index("-tb") + 1] == "2"
-    assert cmd[cmd.index("--poll") + 1] == "0"
+    assert "--poll" not in cmd
     assert cmd[cmd.index("--device") + 1] == "Vulkan0"
 
 
@@ -60,3 +64,60 @@ def test_effective_asr_threads_caps_legacy_six_threads_to_isolated_cores() -> No
     cfg_unrestricted = AppConfig(asr=AsrConfig(num_threads=4, cpu_isolate_cores=0))
     provider2 = LiveAsrSubtitleProvider(cfg_unrestricted)
     assert provider2._effective_asr_threads() == 4
+
+
+def test_pick_sherpa_cuda_wheel_url_selects_highest_matching_cp312_wheel() -> None:
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "enable_gpu_asr.py"
+    spec = importlib.util.spec_from_file_location("enable_gpu_asr", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    sample_html = """
+    <html><body>
+      <a href="https://hf-mirror.com/k2-fsa/wheels/sherpa_onnx-1.12.20+cuda12.cudnn9-cp312-cp312-win_amd64.whl">old</a>
+      <a href="https://hf-mirror.com/k2-fsa/wheels/sherpa_onnx-1.12.36%2Bcuda12.cudnn9-cp312-cp312-win_amd64.whl">new</a>
+      <a href="https://hf-mirror.com/k2-fsa/wheels/sherpa_onnx-2.0.5+cuda13.cudnn9-cp312-cp312-win_amd64.whl">wrong cuda</a>
+      <a href="https://hf-mirror.com/k2-fsa/wheels/sherpa_onnx-2.1.0+cuda12.cudnn9-cp311-cp311-win_amd64.whl">wrong py</a>
+      <a href="https://hf-mirror.com/k2-fsa/wheels/sherpa_onnx-2.2.0+cuda12.cudnn9-cp312-cp312-manylinux2014_x86_64.whl">wrong os</a>
+    </body></html>
+    """
+    chosen = mod.pick_sherpa_cuda_wheel_url(sample_html, 3, 12, arch="win_amd64")
+    assert chosen == "https://hf-mirror.com/k2-fsa/wheels/sherpa_onnx-1.12.36%2Bcuda12.cudnn9-cp312-cp312-win_amd64.whl"
+
+    rel_html = '<a href="wheels/sherpa_onnx-1.12.39+cuda12.cudnn9-cp312-cp312-win_amd64.whl">rel</a>'
+    assert (
+        mod.pick_sherpa_cuda_wheel_url(
+            rel_html, 3, 12, arch="win_amd64", base_url="https://k2-fsa.github.io/sherpa/onnx/cuda-cn.html"
+        )
+        == "https://k2-fsa.github.io/sherpa/onnx/wheels/sherpa_onnx-1.12.39+cuda12.cudnn9-cp312-cp312-win_amd64.whl"
+    )
+    assert mod.pick_sherpa_cuda_wheel_url(sample_html, 3, 13, arch="win_amd64") is None
+
+
+def test_parakeet_recognizer_falls_back_gracefully_from_cuda_to_cpu(tmp_path: Path, monkeypatch) -> None:
+    for fname in ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"):
+        (tmp_path / fname).write_bytes(b"stub")
+
+    calls: list[tuple[str, int, str]] = []
+
+    class _FakeOfflineRecognizer:
+        @staticmethod
+        def from_transducer(**kwargs):
+            prov = kwargs.get("provider", "cpu")
+            nthr = kwargs.get("num_threads", 0)
+            method = kwargs.get("decoding_method", "")
+            calls.append((prov, nthr, method))
+            if prov == "cuda":
+                raise RuntimeError("CUDA provider unavailable in fake module")
+            return object()
+
+    fake_sherpa = types.ModuleType("sherpa_onnx")
+    fake_sherpa.__version__ = "1.12.36+cuda12.cudnn9"
+    fake_sherpa.OfflineRecognizer = _FakeOfflineRecognizer
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", fake_sherpa)
+
+    rec = SherpaParakeetRecognizer(model_dir=tmp_path, num_threads=4, provider="auto")
+    assert rec.active_provider == "cpu"
+    assert "CUDA provider unavailable" in rec.cuda_fallback_error
+    assert calls == [("cuda", 1, "greedy_search"), ("cpu", 4, "greedy_search")]
